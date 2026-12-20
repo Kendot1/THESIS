@@ -12,6 +12,9 @@ const nextConfig = (phase: string): NextConfig => ({
     '/*': ['./artifacts/accuracy/saved_predictions.csv'],
   },
   experimental: {
+    // Next's dev HMR cache rewraps a bodyless HEAD reply in an empty stream.
+    // Keep normal deployment caching and the About header-only read unchanged.
+    ...(phase === "phase-development-server" ? { serverComponentsHmrCache: false } : {}),
     optimizePackageImports: ["lucide-react", "recharts", "@base-ui/react"],
   },
   images: {
