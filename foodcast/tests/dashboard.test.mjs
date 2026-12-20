@@ -18,7 +18,7 @@ function loadModule(file, imports = {}, globals = {}) {
   });
   const exports = {};
   vm.runInNewContext(outputText, {
-    exports, process, console, Response, URL, ...globals, fetch: () => { throw new Error('Unexpected network request'); }, Deno: { env: { get: () => '' } },
+    exports, process, console, Response, URL, Headers, AbortSignal, fetch: () => { throw new Error('Unexpected network request'); }, Deno: { env: { get: () => '' } }, ...globals,
     require: (name) => {
       if (Object.hasOwn(imports, name)) return imports[name];
       throw new Error(`Unexpected eager import: ${name}`);
@@ -45,8 +45,10 @@ function edgeHandler(resolveQuery, now) {
   const client = { rpc(name, params) { return Promise.resolve(resolveQuery({ table: name, params })); }, from(table) {
     const state = { table, filters: {} };
     const query = {
-      select(columns) { state.columns = columns; return this; },
-      order() { return this; }, gte() { return this; }, limit() { return this; },
+      select(columns, options) { state.columns = columns; if (options) state.selectOptions = options; return this; },
+      order(column, options) { (state.orders ??= []).push([column, options]); return this; },
+      gte() { return this; }, limit(count) { state.limit = count; return this; },
+      abortSignal(signal) { state.bounded = signal instanceof AbortSignal; return this; },
       in() { return this; }, neq() { return this; },
       eq(key, value) { state.filters[key] = value; return this; },
       not() { return this; },
@@ -628,34 +630,120 @@ test('publication clock is neutral on server and wakes on the exact Manila bound
   cleanup();
 });
 
-test('actual About ISR route exposes only the tracked count, never product forecasts or identities', async () => {
-  const summary = loadData().toDashboardProduct(issuedProduct(), justBeforeMidnight);
-  assert.equal(summary.predictedPrice, 146);
+test('actual About page reads only bounded HEAD counts, never the quote or metrics providers', async () => {
+  const sentinel = 731.2316942875306;
+  const oldProduct = { name: 'Forecast Fixture Commodity', predictedPrice: sentinel };
+  const oldStatus = { rowCount: 13, metrics: { product_quotes: [oldProduct] } };
+  const readMethods = [];
+  const quoteReads = [];
+  const queries = [];
+  const edge = (catalogResult, runResult) => edgeHandler(query => {
+    queries.push(query);
+    assert.equal(query.bounded, true, 'Each count has a deadline');
+    if (query.table === 'products') {
+      assert.equal(query.columns, 'id');
+      assert.deepEqual(JSON.parse(JSON.stringify(query.selectOptions)), { count: 'exact', head: true });
+      return catalogResult;
+    }
+    assert.equal(query.table, 'forecast_runs', 'No prices, forecasts or product rows may be read');
+    assert.equal(query.columns, 'row_count');
+    assert.equal(query.limit, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(query.orders)), [
+      ['generated_at', { ascending: false }], ['id', { ascending: false }],
+    ]);
+    return runResult;
+  });
+  const productOk = { count: 42, data: null, error: null };
+  const runOk = { data: { row_count: 13 }, error: null };
+  const disabled = { error: { message: 'fixture database outage' } };
+  let handler = edge(productOk, runOk);
   let passed;
-  let fails = false;
+  const wire = [];
+  const prefix = 'https://synthetic-about.test/functions/v1/foodcast/about-counts';
+  const fixtureFetch = async (url, init) => {
+    readMethods.push([String(url), init.method]);
+    assert.equal(String(url), prefix);
+    assert.equal(init.method, 'HEAD');
+    assert.equal(init.cache, 'no-store');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.signal.aborted, false);
+    assert.equal(init.headers.apikey, 'fixture-public-key');
+    assert.equal(init.headers.Authorization, 'Bearer fixture-public-key');
+    const response = await handler(new Request(String(url), init));
+    assert.equal(response.body, null);
+    assert.equal(response.headers.get('cache-control'), 'no-store, max-age=0');
+    wire.push([...response.headers]);
+    return response;
+  };
+  const loader = (fetchImpl, env = {}) => loadModule('app/lib/about-counts.server.ts', { 'server-only': {} }, {
+    fetch: fetchImpl,
+    process: { env: { NEXT_PUBLIC_SUPABASE_URL: 'https://synthetic-about.test',
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: 'fixture-public-key', ...env } },
+  });
   const Client = props => {
     passed = props;
-    return createElement('span', null, props.trackedProductCount ?? 'unavailable');
+    return createElement('span', null, props.catalogProductCount ?? '—', '/', props.forecastRowCount ?? '—');
   };
   const route = loadModule('app/About/page.tsx', {
     '../client/About': Client,
+    '../lib/about-counts.server': loader(fixtureFetch),
+    // These are the old provider paths. Keeping fixtures makes this behavioral
+    // assertion fail on the old page, rather than only at module resolution.
     '../lib/data': {
-      fetchDashboardProducts: async () => {
-        if (fails) throw new Error('fixture outage');
-        return [summary];
-      },
-      fetchForecastStatus: async () => null,
+      fetchDashboardProducts: async () => { quoteReads.push(['dashboard-products', oldProduct]); return [oldProduct]; },
+      fetchForecastStatus: async () => { quoteReads.push(['forecast-status', oldStatus]); return oldStatus; },
     },
     '../lib/model-quality': { withModelCapability: status => status },
     '../lib/model-quality.json': {},
     'react/jsx-runtime': jsxRuntime,
   });
-  assert.equal(renderToStaticMarkup(await route.default()), '<span>1</span>');
-  assert.deepEqual(JSON.parse(JSON.stringify(passed)), { trackedProductCount: 1, initialForecastStatus: null });
-  assert.doesNotMatch(JSON.stringify(passed), /predictedPrice|forecastDate|2026-12-20|Commodity/);
-  fails = true;
-  assert.equal(renderToStaticMarkup(await route.default()), '<span>unavailable</span>');
-  assert.equal(passed.trackedProductCount, null);
+
+  const html = renderToStaticMarkup(await route.default());
+  assert.deepEqual(quoteReads.map(([route]) => route), [], 'About must not fetch quotes or model metrics');
+  assert.deepEqual(readMethods, [[prefix, 'HEAD']]);
+  assert.equal(html, '<span>42/13</span>');
+  assert.deepEqual(JSON.parse(JSON.stringify(passed)), { catalogProductCount: 42, forecastRowCount: 13 });
+  for (const surface of [html, JSON.stringify(passed), JSON.stringify(wire)]) {
+    assert.ok(!surface.includes(String(sentinel)));
+    assert.doesNotMatch(surface, /predictedPrice|forecastDate|product_quotes|Forecast Fixture Commodity/);
+  }
+  assert.equal(queries.length, 2);
+  assert.equal(renderToStaticMarkup(await route.default()), '<span>42/13</span>');
+  assert.equal(queries.length, 2, 'Fresh scalar cache coalesces repeated About reads');
+
+  handler = edge({ count: 0, data: null, error: null }, { data: { row_count: 0 }, error: null });
+  assert.equal(renderToStaticMarkup(await route.default()), '<span>0/0</span>');
+  handler = edge(disabled, runOk);
+  assert.equal(renderToStaticMarkup(await route.default()), '<span>—/13</span>');
+  handler = edge(productOk, { data: null, error: null });
+  assert.equal(renderToStaticMarkup(await route.default()), '<span>42/—</span>');
+  handler = edge({ count: '42', data: null, error: null }, { data: { row_count: -1 }, error: null });
+  assert.equal(renderToStaticMarkup(await route.default()), '<span>—/—</span>');
+  handler = edge(disabled, disabled);
+  assert.equal(renderToStaticMarkup(await route.default()), '<span>—/—</span>');
+  const unavailable = await handler(new Request(prefix, { method: 'HEAD' }));
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.body, null);
+  assert.equal(unavailable.headers.get('cache-control'), 'no-store, max-age=0');
+  assert.equal(unavailable.headers.has('x-foodcast-catalog-product-count'), false);
+  const before = queries.length;
+  const get = await handler(new Request(prefix));
+  assert.equal(get.status, 405);
+  assert.equal(get.headers.get('allow'), 'HEAD');
+  assert.equal(get.headers.get('cache-control'), 'no-store, max-age=0');
+  assert.equal(queries.length, before, 'Wrong methods never query the provider');
+
+  const bodyResponse = new Response(JSON.stringify(oldProduct), { headers: { 'X-Foodcast-Catalog-Product-Count': '42' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(await loader(async () => bodyResponse).fetchAboutCounts())),
+    { catalogProductCount: null, forecastRowCount: null });
+  assert.equal(bodyResponse.bodyUsed, false, 'About never decodes rows or summaries');
+  const malformed = new Response(null, { headers: { 'X-Foodcast-Catalog-Product-Count': '9007199254740992',
+    'X-Foodcast-Forecast-Row-Count': '1e3' } });
+  assert.deepEqual(JSON.parse(JSON.stringify(await loader(async () => malformed).fetchAboutCounts())),
+    { catalogProductCount: null, forecastRowCount: null });
+  assert.deepEqual(JSON.parse(JSON.stringify(await loader(async () => { throw new Error('must not fetch'); }, {
+    NEXT_PUBLIC_SUPABASE_URL: 'http://nonlocal.test',
+  }).fetchAboutCounts())), { catalogProductCount: null, forecastRowCount: null });
 });
 
 test('dashboard refill ignores the generic hour disk cache and respects its explicit minute memory cache', async () => {

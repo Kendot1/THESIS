@@ -380,6 +380,7 @@ export const translations = {
   builtDesc1: { en: "FOODCAST is a community-focused system designed to help you make better market choices through technology and clear data.", tl: "Layunin ng FOODCAST na tulungan kang magdesisyon nang tama gamit ang teknolohiya at datos." },
   phase: { en: "Phase", tl: "Hakbang" },
   productsTracked: { en: "Products Tracked", tl: "Nababantayang Produkto" },
+  productsInCatalog: { en: "Products in catalog", tl: "Mga produkto sa katalogo" },
   modelAccuracy: { en: "Forecast Accuracy", tl: "Katumpakan ng Pagtataya" },
   marketDataPoints: { en: "Market Data Points", tl: "Datos ng Palengke" },
   forecastPoints: { en: "Forecast Points", tl: "Mga Punto ng Pagtataya" },

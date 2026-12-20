@@ -1,16 +1,10 @@
 import About from "../client/About";
-import { fetchDashboardProducts, fetchForecastStatus } from "../lib/data";
-import { withModelCapability } from "../lib/model-quality";
-import capabilitySnapshot from "../lib/model-quality.json";
+import { fetchAboutCounts } from "../lib/about-counts.server";
 
-export const revalidate = 60;
+// Avoid a cached server response or a build-time request to the provider.
+export const dynamic = "force-dynamic";
 
 export default async function AboutPage() {
-  const [trackedProductCount, rawForecastStatus] = await Promise.all([
-    fetchDashboardProducts().then(products => products.length).catch(() => null),
-    fetchForecastStatus().catch(() => null),
-  ]);
-  const forecastStatus = withModelCapability(rawForecastStatus, capabilitySnapshot);
-  // The About page never renders product quotes. Do not include them in ISR props.
-  return <About trackedProductCount={trackedProductCount} initialForecastStatus={forecastStatus} />;
+  const { catalogProductCount, forecastRowCount } = await fetchAboutCounts();
+  return <About catalogProductCount={catalogProductCount} forecastRowCount={forecastRowCount} />;
 }

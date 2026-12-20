@@ -600,6 +600,50 @@ async function handleDashboardProducts() {
     : row);
 }
 
+// About receives only two scalar counts, never a dashboard quote or run metrics.
+const aboutCountsCache = new MemoryCache<{ catalogProductCount: number | null; forecastRowCount: number | null }>(60_000, 0);
+
+function exactNonnegativeCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+async function handleAboutCounts(request: Request, responseHeaders: HeadersInit): Promise<Response> {
+  const headers = new Headers(responseHeaders);
+  headers.set("Cache-Control", "no-store, max-age=0");
+  if (request.method !== "HEAD") {
+    headers.set("Allow", "HEAD");
+    return new Response(null, { status: 405, headers });
+  }
+
+  try {
+    const counts = await aboutCountsCache.getOrFetch(async () => {
+      const db = getSupabase();
+      const signal = AbortSignal.timeout(4_000);
+      const [catalog, run] = await Promise.allSettled([
+        (async () => await db.from("products").select("id", { count: "exact", head: true }).abortSignal(signal))(),
+        (async () => await db.from("forecast_runs").select("row_count")
+          .order("generated_at", { ascending: false }).order("id", { ascending: false })
+          .limit(1).abortSignal(signal).maybeSingle())(),
+      ]);
+      const catalogProductCount = catalog.status === "fulfilled" && !catalog.value.error && catalog.value.data === null
+        ? exactNonnegativeCount(catalog.value.count) : null;
+      const forecastRowCount = run.status === "fulfilled" && !run.value.error
+        ? exactNonnegativeCount(run.value.data?.row_count) : null;
+      if (catalogProductCount === null && forecastRowCount === null) throw new Error("About counts unavailable");
+      return { catalogProductCount, forecastRowCount };
+    });
+    if (counts.catalogProductCount !== null) {
+      headers.set("X-Foodcast-Catalog-Product-Count", String(counts.catalogProductCount));
+    }
+    if (counts.forecastRowCount !== null) {
+      headers.set("X-Foodcast-Forecast-Row-Count", String(counts.forecastRowCount));
+    }
+    return new Response(null, { status: 200, headers });
+  } catch {
+    return new Response(null, { status: 503, headers });
+  }
+}
+
 const forecastStatusCache = new MemoryCache<any>(300_000, 600_000);
 
 async function handleForecastStatus() {
@@ -760,6 +804,8 @@ serve(async (req) => {
       case "dashboard-products":
         result = await handleDashboardProducts()
         break
+      case "about-counts":
+        return await handleAboutCounts(req, { ...corsHeaders, ...rateLimitHeaders });
       case "forecast-status":
         result = await handleForecastStatus()
         break
@@ -792,6 +838,7 @@ serve(async (req) => {
               "/foodcast/products?page=1&limit=20&category=...&search=...&lite=true",
               "/foodcast/product-history?name=...&variant=...&origin=...&category=...&unit=...",
               "/foodcast/dashboard-products",
+              "HEAD /foodcast/about-counts",
               "/foodcast/forecast-status",
               "/foodcast/news",
               "/foodcast/comparisons",
