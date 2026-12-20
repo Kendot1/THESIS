@@ -1,0 +1,149 @@
+# One-shot QA branch only. Do not open a PR from it: stock PR validation includes model tests.
+name: FOODCAST dated publication acceptance (synthetic only)
+"on":
+  push:
+    branches:
+      - qa/foodcast-vintage-acceptance-07401124
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foodcast-vintage-acceptance-07401124
+  cancel-in-progress: true
+
+jobs:
+  route_acceptance:
+    if: ${{ github.repository == 'Kendot1/FOODCAST' && github.event_name == 'push' && github.ref == 'refs/heads/qa/foodcast-vintage-acceptance-07401124' && !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      CI: 'true'
+    steps:
+      - name: Checkout this exact QA commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Require exact review base and QA-only additions
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=0740112440942c1e637dd1f7aff7a7abeac979f6
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$base"
+          test "$(git rev-parse "$base^{tree}")" = 190879c2ac7cb3bc5ba4656ab61ccc26144cacbc
+          expected="$(printf '%s\t%s\n' \
+            A .github/workflows/foodcast-vintage-acceptance.yml \
+            A qa/foodcast-vintage-acceptance/font-mock.cjs \
+            A qa/foodcast-vintage-acceptance/loopback-only.cjs \
+            A qa/foodcast-vintage-acceptance/package-lock.json \
+            A qa/foodcast-vintage-acceptance/package.json \
+            A qa/foodcast-vintage-acceptance/run.cjs | LC_ALL=C sort)"
+          actual="$(git diff --no-ext-diff --no-renames --name-status "$base" HEAD | LC_ALL=C sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            printf '%s\n' 'Refusing to run: expected only the six reviewed QA additions.' >&2
+            exit 1
+          fi
+          while IFS=$'\t' read -r _ file; do
+            mode="$(git ls-tree HEAD -- "$file" | cut -d' ' -f1)"
+            test "$mode" = 100644
+          done <<< "$actual"
+          test "$(git rev-parse HEAD:foodcast/pnpm-lock.yaml)" = 96016afde5a7fc12f187cba363d3d52a0796e129
+          test "$(git rev-parse HEAD:foodcast/tests/saved-period-display.test.mjs)" = 25648a382eadc5d4ef543544af0233f6f321c21f
+          for parent in . foodcast; do
+            for env_file in .env .env.local .env.development .env.development.local .env.production .env.production.local .env.test .env.test.local; do
+              if [[ -e "$parent/$env_file" || -L "$parent/$env_file" ]]; then
+                printf '%s\n' 'Refusing to run: unexpected local environment file.' >&2
+                exit 1
+              fi
+            done
+          done
+          printf 'Exact app parent %s; QA commit %s\n' "$base" "$GITHUB_SHA"
+
+      - name: Set up Node 22.19.0, without package manager caching
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.19.0'
+          architecture: x64
+          package-manager-cache: false
+
+      - name: Set up pinned pnpm without automatic install or cache
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '10.28.2'
+          package_json_file: foodcast/package.json
+          run_install: 'false'
+          cache: 'false'
+
+      - name: Install locked frontend dependencies without lifecycle scripts
+        working-directory: foodcast
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.versions.node')" = '22.19.0'
+          test "$(pnpm --version)" = '10.28.2'
+          timeout --signal=TERM --kill-after=10s 165s pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Preflight the pinned native SWC compiler (25-second bound)
+        shell: bash
+        run: timeout --signal=TERM --kill-after=5s 25s node qa/foodcast-vintage-acceptance/run.cjs --swc-preflight
+
+      - name: Check full frontend TypeScript, with generated Next route types
+        working-directory: foodcast
+        shell: bash
+        run: |
+          set -euo pipefail
+          loop_guard="$GITHUB_WORKSPACE/qa/foodcast-vintage-acceptance/loopback-only.cjs"
+          timeout --signal=TERM --kill-after=5s 60s node --require "$loop_guard" node_modules/next/dist/bin/next typegen
+          timeout --signal=TERM --kill-after=5s 100s node --require "$loop_guard" node_modules/typescript/bin/tsc --noEmit --incremental false --pretty false
+
+      - name: Verify only enumerated offline JavaScript and TypeScript fixtures
+        working-directory: foodcast
+        shell: bash
+        run: |
+          set -euo pipefail
+          loop_guard="$GITHUB_WORKSPACE/qa/foodcast-vintage-acceptance/loopback-only.cjs"
+          tap="$(mktemp "$RUNNER_TEMP/foodcast-vintage-tap.XXXXXX")"
+          trap 'rm -f "$tap"' EXIT
+          timeout --signal=TERM --kill-after=5s 85s node --require "$loop_guard" --test --test-reporter=tap --test-concurrency=2 \
+            app/lib/forecast-horizons.test.mjs app/lib/model-quality.test.mjs \
+            tests/build-request-budget.test.mjs tests/dashboard.test.mjs tests/featured-forecast-parity.test.mjs \
+            tests/forecast-workflow.test.mjs tests/saved-history-artifact.test.mjs tests/saved-period-display.test.mjs \
+            tests/supabase-confidence-source.test.mjs ../supabase/functions/foodcast/forecast.test.mjs \
+            ../supabase/functions/foodcast/quality.test.mjs ../supabase/functions/foodcast/status.test.mjs | tee "$tap"
+          for count in 'tests 77' 'pass 77' 'fail 0' 'cancelled 0' 'skipped 0' 'todo 0'; do
+            if ! grep -Fxq "# $count" "$tap"; then
+              printf 'Refusing acceptance: unexpected offline fixture result (%s).\n' "$count" >&2
+              exit 1
+            fi
+          done
+          node ../qa/foodcast-vintage-acceptance/run.cjs --fixture-self-test
+
+      - name: Install the separate locked browser test harness
+        working-directory: qa/foodcast-vintage-acceptance
+        shell: bash
+        run: timeout --signal=TERM --kill-after=5s 60s npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Use installed Chrome; obtain official Chromium only if needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in /usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium; do
+            if [[ -x "$path" ]]; then
+              timeout --signal=TERM --kill-after=5s 12s "$path" --version
+              printf 'FOODCAST_QA_CHROME=%s\n' "$path" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/foodcast-route-qa-browser"
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s\n' "$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+          timeout --signal=TERM --kill-after=10s 150s \
+            node qa/foodcast-vintage-acceptance/node_modules/playwright-core/cli.js install --only-shell chromium
+
+      - name: Verify actual publication pages and archive on synthetic loopback only
+        shell: bash
+        run: timeout --signal=TERM --kill-after=10s 475s node qa/foodcast-vintage-acceptance/run.cjs
