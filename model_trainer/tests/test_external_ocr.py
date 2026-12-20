@@ -3,13 +3,13 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from external_context.build_context import ROOT, encode, sha256
+from external_context.build_context import encode, sha256
 from external_context.ocr_customs import checked_completed, write_once
 
 
 class OCRProvenanceTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(dir=ROOT / ".tmp")
+        self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.path = self.root / "page.json"

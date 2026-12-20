@@ -109,6 +109,7 @@ class TestPredictionWriterPeriods(unittest.TestCase):
         history = pd.DataFrame({
             "report_date": pd.date_range("2026-08-01", origin, freq="D"),
             "observed_price": np.linspace(40.0, 60.0, 66),
+            "price_index": np.linspace(40.0, 60.0, 66),
             "is_observed": True,
         })
         dates = origin.to_datetime64() + np.arange(1, 8).astype("timedelta64[D]")
@@ -134,9 +135,43 @@ class TestPredictionWriterPeriods(unittest.TestCase):
                          ("2026-10-06", "2026-10-12"))
         self.assertEqual(weekly[-1]["forecast_step"], 4)
         self.assertEqual((monthly[0]["target_period_start"], monthly[0]["target_period_end"]),
-                         ("2026-10-06", "2026-11-04"))
+                         ("2026-10-05", "2026-11-03"))
+        self.assertEqual((monthly[0]["covered_days"], monthly[0]["period_days"]), (8, 30))
+        self.assertTrue(monthly[0]["unavailable"])
+        self.assertIsNone(monthly[0]["predicted_price"])
         self.assertEqual((daily[0]["lower_bound"], daily[0]["upper_bound"]), (59.0, 64.0))
         self.assertTrue(all(row["confidence_level"] == "Insufficient data" for row in weekly + monthly))
+
+    def test_monthly_mean_includes_origin_and_only_next_29_forecasts(self):
+        origin = pd.Timestamp("2026-10-05")
+        history = pd.DataFrame({
+            "report_date": [origin],
+            "price_index": [60.0],
+            "observed_price": [60.0],
+            "is_observed": [True],
+        })
+        dates = origin.to_datetime64() + np.arange(1, 31).astype("timedelta64[D]")
+        points = np.arange(61.0, 91.0)
+        points[-1] = 1000.0  # The thirtieth future day is outside this contract.
+
+        def monthly_for(series):
+            rows = PredictionWriter._production_rows(
+                "product-1", dates, points, origin, series, {},
+            )
+            return next(row for row in rows if row["forecast_horizon"] == "monthly")
+
+        monthly = monthly_for(history)
+        self.assertEqual((monthly["target_period_start"], monthly["target_period_end"]),
+                         ("2026-10-05", "2026-11-03"))
+        self.assertEqual((monthly["covered_days"], monthly["period_days"]), (30, 30))
+        self.assertFalse(monthly["unavailable"])
+        self.assertEqual(monthly["predicted_price"], 74.5)
+
+        # An extra later forecast must not substitute for a missing issue-date anchor.
+        missing_anchor = monthly_for(history.assign(price_index=np.nan))
+        self.assertEqual(missing_anchor["covered_days"], 29)
+        self.assertTrue(missing_anchor["unavailable"])
+        self.assertIsNone(missing_anchor["predicted_price"])
 
 
 if __name__ == "__main__":
