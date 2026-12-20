@@ -6,7 +6,6 @@ from io import BytesIO
 import re
 
 import pdfplumber
-import requests
 
 try:
     from .utils import extract_date_from_url
@@ -108,6 +107,67 @@ def parse_daily_tables(pages, report_date, url, *, raw_only=False):
     return rows, stats
 
 
+def _validate_report_text(full_text: str, report_date: date) -> None:
+    normalized = " ".join(full_text.split()).casefold()
+    if "daily price index" not in normalized:
+        raise RuntimeError("PDF is not a DA Daily Price Index report")
+    if 'prevailing retail price per' not in normalized or 'unit (p/unit)' not in normalized:
+        raise RuntimeError("Daily Price Index table header was not found")
+    if not _matches_report_date(full_text, report_date):
+        raise RuntimeError(
+            f"PDF report date does not match its URL date {report_date.isoformat()}"
+        )
+
+
+_MONITORING_LINE = re.compile(r"Date\s+of\s+Monitoring\b(.*)", re.IGNORECASE)
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_WEEKDAY_NAMES = "|".join(_WEEKDAYS)
+_MONITORING_VALUE = re.compile(
+    rf"(?:(?P<before>{_WEEKDAY_NAMES}),?\s+)?(?P<date>.*?)"
+    rf"(?:\s+(?:\((?P<parenthesized>{_WEEKDAY_NAMES})\)|(?P<after>{_WEEKDAY_NAMES})))?",
+    re.IGNORECASE,
+)
+
+
+def _explicit_monitoring_date(first_page: str) -> date:
+    # Parse only an explicit same-line field on page one. The historical
+    # parser's untitled-date fallback is not evidence of the monitoring date.
+    if __package__:
+        from .build_daily_price_index_sql import DATE_RE, DAY_MONTH_DATE_RE, _date_from_text
+    else:
+        from build_daily_price_index_sql import DATE_RE, DAY_MONTH_DATE_RE, _date_from_text
+
+    fields = [match.group(1).strip() for line in first_page.splitlines()
+              if (match := _MONITORING_LINE.fullmatch(line.strip()))]
+    if len(fields) != 1 or not fields[0].startswith(":"):
+        raise RuntimeError("PDF first page must contain exactly one explicit Date of Monitoring field")
+    value = _MONITORING_VALUE.fullmatch(fields[0][1:].strip())
+    if value is None or not any(pattern.fullmatch(value["date"]) for pattern in (DATE_RE, DAY_MONTH_DATE_RE)):
+        raise RuntimeError("PDF Date of Monitoring field does not contain one supported date")
+    printed = _date_from_text(value["date"])
+    if printed is None:
+        raise RuntimeError("PDF Date of Monitoring field has an invalid calendar date")
+    weekdays = [value[name] for name in ("before", "parenthesized", "after") if value[name]]
+    if len(weekdays) > 1 or (weekdays and weekdays[0].casefold() != _WEEKDAYS[printed.weekday()].casefold()):
+        raise RuntimeError("PDF Date of Monitoring field has a conflicting weekday")
+    return printed
+
+
+def read_staged_daily_index_provenance(content: bytes, report_date: date) -> tuple[date, int]:
+    """Verify first-page monitoring date and report identity without parsing prices."""
+    if not content.startswith(b"%PDF-"):
+        raise RuntimeError("Official source response is not a PDF")
+    with pdfplumber.open(BytesIO(content)) as pdf:
+        pages = [page.extract_text() or "" for page in pdf.pages]
+    if not pages or any(not text.strip() for text in pages):
+        raise RuntimeError("PDF has empty or unextractable pages")
+    printed_date = _explicit_monitoring_date(pages[0])
+    if printed_date != report_date:
+        raise RuntimeError(f"PDF Date of Monitoring {printed_date} does not match URL date {report_date}")
+    _validate_report_text("\n".join(pages), report_date)
+    return printed_date, len(pages)
+
+
 def parse_pdf(url: str, *, deterministic=False, artifact_dir=None, return_metadata=False) -> list[dict]:
     """Parse a DA Daily Price Index PDF, failing closed on the wrong report.
 
@@ -148,15 +208,7 @@ def parse_pdf(url: str, *, deterministic=False, artifact_dir=None, return_metada
         )
 
     full_text = "\n".join(pages)
-    normalized = " ".join(full_text.split()).casefold()
-    if "daily price index" not in normalized:
-        raise RuntimeError("PDF is not a DA Daily Price Index report")
-    if 'prevailing retail price per' not in normalized or 'unit (p/unit)' not in normalized:
-        raise RuntimeError("Daily Price Index table header was not found")
-    if not _matches_report_date(full_text, report_date):
-        raise RuntimeError(
-            f"PDF report date does not match its URL date {report_date.isoformat()}"
-        )
+    _validate_report_text(full_text, report_date)
 
     if deterministic:
         from pathlib import Path
