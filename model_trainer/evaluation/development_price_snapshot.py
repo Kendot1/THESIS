@@ -246,6 +246,7 @@ def prepare_development_snapshot(
     preprocessor, raw, reviewed_cells, *, origins, declared_series,
     history_start, development_start, development_through, label_cutoff,
     reserved_from=None, max_anchor_age_days=7, candidate_csv=None, candidate_receipt=None,
+    include_label_panel_sha256=False,
 ):
     """Return feature panels and a coverage/evidence report, never a model.
 
@@ -253,6 +254,8 @@ def prepare_development_snapshot(
     caller. The adapter verifies its bytes and internal alignment, not the
     truth of an external attestation or a supposed historical issuance.
     """
+    if type(include_label_panel_sha256) is not bool:
+        raise ValueError("The label-panel digest option must be an explicit boolean")
     if not set(RAW_FIELDS).issubset(raw.columns) or not set(REVIEW_FIELDS).issubset(reviewed_cells.columns):
         raise ValueError("Raw and reviewed source fields are required")
     if not raw.columns.is_unique or not reviewed_cells.columns.is_unique:
@@ -311,6 +314,13 @@ def prepare_development_snapshot(
     # Closed calendar periods only. Do not prepare labels on the label cutoff day.
     label_through = min(limit, label_day - timedelta(days=1))
     labels_panel, labels_receipt = _prepared(preprocessor, raw, reviews, label_time, label_through, declared)
+    if include_label_panel_sha256:
+        labels_receipt = {
+            **labels_receipt,
+            "label_panel_sha256": _panel_digest(
+                labels_panel, label_time, labels_receipt.get("physical_unit_registry_policy")
+            ),
+        }
     labels = _observations(labels_panel)
 
     expected = {}
