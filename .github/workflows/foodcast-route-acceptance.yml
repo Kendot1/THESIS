@@ -1,0 +1,115 @@
+# One-shot QA branch only. Do not open a PR from it: stock PR validation includes model tests.
+name: FOODCAST route acceptance (synthetic only)
+"on":
+  push:
+    branches:
+      - qa/foodcast-route-acceptance-teardown-4ad2089b
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foodcast-route-acceptance-teardown-4ad2089b
+  cancel-in-progress: true
+
+jobs:
+  route_acceptance:
+    if: ${{ github.repository == 'Kendot1/FOODCAST' && github.event_name == 'push' && github.ref == 'refs/heads/qa/foodcast-route-acceptance-teardown-4ad2089b' && !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+      CI: 'true'
+    steps:
+      - name: Checkout this exact QA commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Require exact review base and QA-only additions
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=4ad2089b93b18f231e108c81fdd375a21a26384a
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$base"
+          expected="$(printf '%s\t%s\n' \
+            A .github/workflows/foodcast-route-acceptance.yml \
+            A qa/foodcast-route-acceptance/font-mock.cjs \
+            A qa/foodcast-route-acceptance/package-lock.json \
+            A qa/foodcast-route-acceptance/package.json \
+            A qa/foodcast-route-acceptance/run.cjs | LC_ALL=C sort)"
+          actual="$(git diff --no-ext-diff --no-renames --name-status "$base" HEAD | LC_ALL=C sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            printf '%s\n' 'Refusing to run: expected only the five reviewed QA additions.' >&2
+            exit 1
+          fi
+          while IFS=$'\t' read -r _ file; do
+            mode="$(git ls-tree HEAD -- "$file" | cut -d' ' -f1)"
+            test "$mode" = 100644
+          done <<< "$actual"
+          test "$(git rev-parse HEAD:foodcast/pnpm-lock.yaml)" = 96016afde5a7fc12f187cba363d3d52a0796e129
+          for parent in . foodcast; do
+            for env_file in .env .env.local .env.development .env.development.local; do
+              if [[ -e "$parent/$env_file" || -L "$parent/$env_file" ]]; then
+                printf '%s\n' 'Refusing to run: unexpected local environment file.' >&2
+                exit 1
+              fi
+            done
+          done
+          printf 'Exact app parent %s; QA commit %s\n' "$base" "$GITHUB_SHA"
+
+      - name: Set up Node 22.19.0, without package manager caching
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.19.0'
+          architecture: x64
+          package-manager-cache: false
+
+      - name: Set up pinned pnpm without automatic install or cache
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: '10.28.2'
+          package_json_file: foodcast/package.json
+          run_install: 'false'
+          cache: 'false'
+
+      - name: Install locked frontend dependencies without lifecycle scripts
+        working-directory: foodcast
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.versions.node')" = '22.19.0'
+          test "$(pnpm --version)" = '10.28.2'
+          pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Preflight the pinned native SWC compiler (25-second bound)
+        shell: bash
+        run: timeout --signal=TERM --kill-after=5s 25s node qa/foodcast-route-acceptance/run.cjs --swc-preflight
+
+      - name: Install the separate locked browser test harness
+        working-directory: qa/foodcast-route-acceptance
+        shell: bash
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Use installed Chrome; obtain official Chromium only if needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in /usr/bin/google-chrome /usr/bin/google-chrome-stable /usr/bin/chromium; do
+            if [[ -x "$path" ]]; then
+              timeout --signal=TERM --kill-after=5s 12s "$path" --version
+              printf 'FOODCAST_QA_CHROME=%s\n' "$path" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/foodcast-route-qa-browser"
+          printf 'PLAYWRIGHT_BROWSERS_PATH=%s\n' "$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+          timeout --signal=TERM --kill-after=10s 150s \
+            node qa/foodcast-route-acceptance/node_modules/playwright-core/cli.js install --only-shell chromium
+
+      - name: Verify actual Predict and Product routes on isolated local fixtures
+        shell: bash
+        run: timeout --signal=TERM --kill-after=10s 390s node qa/foodcast-route-acceptance/run.cjs
