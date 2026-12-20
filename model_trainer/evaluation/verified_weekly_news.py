@@ -14,6 +14,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 POLICY = "reviewed_weekly_news_previous_7_manila_days_v1"
+FREEZE_POLICY = "reviewed_weekly_news_known_strictly_before_freeze_v1"
 SERIES_FIELDS = ("product_category", "product_name", "product_variant", "origin", "unit")
 MANILA = timezone(timedelta(hours=8), "Asia/Manila")
 UTC = timezone.utc
@@ -155,21 +156,24 @@ def _concept_conflicts(articles):
     }
 
 
-def prepare_verified_weekly_news(receipts, *, series_scope, available_through):
-    """Build a reviewed-article count lower bound per series for one origin.
-
-    The source-body hash and completed review hash/times are caller-attested
-    against immutable evidence. News missing from the reviewed archive is
-    unknown, not zero. Never feed this output into a model automatically.
-    """
-    keys = _scope(series_scope)
+def _prepare_context(receipts, keys, cutoff, frozen=None):
     scoped = set(keys)
-    cutoff = _instant(available_through)
+    availability_boundary = cutoff if frozen is None else frozen
+    late = ("not_available_strictly_before_issue" if frozen is None
+            else "not_available_strictly_before_freeze")
     origin_day = cutoff.astimezone(MANILA).date()
     start = origin_day - timedelta(days=LOOKBACK)
     end = origin_day - timedelta(days=1)
     available, rejected = [], Counter()
     for receipt in receipts:
+        if frozen is not None and isinstance(receipt, Mapping):
+            try:
+                if _instant(receipt.get("reviewed_at")) >= frozen:
+                    rejected[late] += 1
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                # The normal receipt validator reports unknown chronology.
+                pass
         try:
             article = _receipt(receipt)
         except _InvalidReceipt as error:
@@ -178,8 +182,8 @@ def prepare_verified_weekly_news(receipts, *, series_scope, available_through):
         except (ValueError, TypeError, OverflowError):
             rejected["invalid_vintage_field"] += 1
             continue
-        if article.available_at >= cutoff:
-            rejected["not_available_strictly_before_issue"] += 1
+        if article.available_at >= availability_boundary:
+            rejected[late] += 1
         else:
             available.append(article)
 
@@ -223,7 +227,7 @@ def prepare_verified_weekly_news(receipts, *, series_scope, available_through):
         "feature_policy": POLICY, "forecast_origin_manila": origin_day.isoformat(),
         "publication_window_start_manila": start.isoformat(),
         "publication_window_end_manila": end.isoformat(),
-        "available_strictly_before_utc": cutoff.isoformat(),
+        "available_strictly_before_utc": availability_boundary.isoformat(),
     }
     # Diagnostics about rejected rows are not part of the admitted as-of evidence.
     encoded = json.dumps({**evidence, "series_scope": keys, "articles": supported},
@@ -235,4 +239,63 @@ def prepare_verified_weekly_news(receipts, *, series_scope, available_through):
         "coverage_complete": False, "source_authenticated_by_this_step": False,
         "training_authorized": False, "publication_authorized": False,
         "rejected_reviews": dict(sorted(rejected.items())),
+    }, supported
+
+
+def prepare_verified_weekly_news(receipts, *, series_scope, available_through):
+    """Build a reviewed-article count lower bound per series for one origin.
+
+    The source-body hash and completed review hash/times are caller-attested
+    against immutable evidence. News missing from the reviewed archive is
+    unknown, not zero. Never feed this output into a model automatically.
+    """
+    rows, audit, _ = _prepare_context(receipts, _scope(series_scope), _instant(available_through))
+    return rows, audit
+
+
+def prepare_verified_weekly_news_at_freeze(receipts, *, series_scope, feature_cutoff, frozen_at):
+    """Version 1 of the freeze-aware intake, including matched readiness by series.
+
+    Calendar window geometry is anchored to the issue day. Evidence knowable
+    only after the exact freeze is discarded before resolving article conflicts.
+    """
+    keys = _scope(series_scope)
+    cutoff, freeze = _instant(feature_cutoff), _instant(frozen_at)
+    day = cutoff.astimezone(MANILA).date()
+    if freeze > cutoff or freeze.astimezone(MANILA).date() != day:
+        raise ValueError("News freeze must be on its Manila origin day and not after issue cutoff")
+    rows, audit, supported = _prepare_context(receipts, keys, cutoff, freeze)
+    per_series = {}
+    for key in keys:
+        matched = [article for article in supported if key in article["matched_series"]]
+        # A completeness reviewer can bind this exact admitted set and window
+        # without knowing the eventual freeze time in advance.
+        wire = {
+            "policy": FREEZE_POLICY, "series": key, "origin": day.isoformat(),
+            "window_start": audit["publication_window_start_manila"],
+            "window_end": audit["publication_window_end_manila"], "articles": matched,
+        }
+        encoded = json.dumps(wire, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        per_series["||".join(key)] = {
+            "series_evidence_sha256": hashlib.sha256(encoded).hexdigest(),
+            "latest_admitted_news_available_at_utc": max(
+                (_instant(article["available_at_utc"]) for article in matched), default=None
+            ),
+        }
+    for item in per_series.values():
+        latest = item["latest_admitted_news_available_at_utc"]
+        if latest is not None:
+            item["latest_admitted_news_available_at_utc"] = latest.isoformat()
+    resolved_rejections = {
+        "not_available_strictly_before_freeze", "outside_previous_seven_manila_days",
+        "duplicate_reviewed_body", "no_exact_requested_series",
+    }
+    return rows, {
+        **audit, "freeze_policy": FREEZE_POLICY,
+        "feature_cutoff_utc": cutoff.isoformat(), "frozen_at_utc": freeze.isoformat(),
+        "unresolved_review_rows": sum(
+            count for reason, count in audit["rejected_reviews"].items()
+            if reason not in resolved_rejections
+        ),
+        "series_evidence": per_series,
     }
