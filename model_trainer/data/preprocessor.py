@@ -147,7 +147,17 @@ class DataPreprocessor:
         }
         return view, audit
 
-    def validate(self, df, *, apply_source_quality_exclusions=True):
+    def prepare_verified_prospective(self, raw, reviewed_cells, available_through):
+        """Prepare an evidence-bound price panel for one origin, without fitting."""
+        from evaluation.verified_price_inputs import prepare_verified_price_panel
+
+        return prepare_verified_price_panel(
+            raw, reviewed_cells, available_through,
+            normalize_unit=normalize_unit, source_date=source_date,
+            canonicalize=lambda rows: self.validate(rows, _verified_units_only=True),
+        )
+
+    def validate(self, df, *, apply_source_quality_exclusions=True, _verified_units_only=False):
         missing = set(self.REQUIRED_COLUMNS) - set(df.columns)
         if missing:
             raise ValueError(f'Missing required columns: {sorted(missing)}')
@@ -158,16 +168,22 @@ class DataPreprocessor:
             df[col] = df[col].fillna('Unknown').astype(str).str.strip()
         df['product_variant'] = df.product_variant.replace({'': 'Standard', 'Unknown': 'Standard', 'null': 'Standard'})
         df['unit'] = df.unit.map(normalize_unit)
-        oil_size = df.product_category.eq('Oils') & df.product_variant.str.lower().isin(['1l', '350ml'])
-        df.loc[oil_size & df.product_variant.str.lower().eq('1l'), 'unit'] = 'liter'
-        df.loc[oil_size & df.product_variant.str.lower().eq('350ml'), 'unit'] = '350ml'
-        df.loc[df.product_name.eq('Chicken Egg'), 'unit'] = 'piece'
-        identity = SERIES_KEY[:-1]
-        known = df[df.unit.ne('unknown')].groupby(identity).unit.agg(lambda s: sorted(set(s)))
-        inferred = {key: values[0] for key, values in known.items() if len(values) == 1}
-        unknown = df.unit.eq('unknown')
-        df.loc[unknown, 'unit'] = [inferred.get(tuple(row), 'unknown')
-                                   for row in df.loc[unknown, identity].itertuples(index=False, name=None)]
+        if _verified_units_only:
+            ambiguous = {'', 'unknown', 'unspecified', 'null', 'none', 'nan', 'n/a', 'unit', 'per unit', 'p/unit'}
+            if df.unit.isin(ambiguous).any():
+                raise ValueError('Verified prospective inputs require explicit reviewed physical units')
+        else:
+            # Frozen bundles and legacy callers must retain their original preprocessing.
+            oil_size = df.product_category.eq('Oils') & df.product_variant.str.lower().isin(['1l', '350ml'])
+            df.loc[oil_size & df.product_variant.str.lower().eq('1l'), 'unit'] = 'liter'
+            df.loc[oil_size & df.product_variant.str.lower().eq('350ml'), 'unit'] = '350ml'
+            df.loc[df.product_name.eq('Chicken Egg'), 'unit'] = 'piece'
+            identity = SERIES_KEY[:-1]
+            known = df[df.unit.ne('unknown')].groupby(identity).unit.agg(lambda s: sorted(set(s)))
+            inferred = {key: values[0] for key, values in known.items() if len(values) == 1}
+            unknown = df.unit.eq('unknown')
+            df.loc[unknown, 'unit'] = [inferred.get(tuple(row), 'unknown')
+                                       for row in df.loc[unknown, identity].itertuples(index=False, name=None)]
         df = df[df.report_date.notna() & np.isfinite(df.price_index) & (df.price_index > 0)].copy()
         df = df[~df.product_name.isin(['', 'Unknown']) & ~df.product_category.isin(['', 'Unknown'])]
         if df.empty:
