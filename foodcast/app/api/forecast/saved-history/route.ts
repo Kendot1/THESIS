@@ -1,8 +1,10 @@
 import { NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
+import { createSavedHistoryArtifactReader } from '../../../lib/saved-history-artifact.mjs';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 interface SavedPredictionRow {
   series: string;
@@ -11,53 +13,47 @@ interface SavedPredictionRow {
   incumbent_served: number;
 }
 
-let cachedCsvData: SavedPredictionRow[] | null = null;
+function parseSavedPredictions(fileContent: string): SavedPredictionRow[] {
+  const lines = fileContent.split('\n');
+  const header = lines[0].split(',').map((h) => h.trim());
+  const seriesIdx = header.indexOf('series');
+  const dateIdx = header.indexOf('target_start');
+  const actualIdx = header.indexOf('actual');
+  const predIdx = header.indexOf('incumbent_served');
 
-function loadSavedPredictions(): SavedPredictionRow[] {
-  if (cachedCsvData) return cachedCsvData;
-  try {
-    const filePath = path.join(process.cwd(), 'artifacts/accuracy/saved_predictions.csv');
-    if (!fs.existsSync(filePath)) return [];
-
-    const fileContent = fs.readFileSync(filePath, 'utf-8');
-    const lines = fileContent.split('\n');
-    const header = lines[0].split(',').map((h) => h.trim());
-    const seriesIdx = header.indexOf('series');
-    const dateIdx = header.indexOf('target_start');
-    const actualIdx = header.indexOf('actual');
-    const predIdx = header.indexOf('incumbent_served');
-
-    if (seriesIdx === -1 || dateIdx === -1 || actualIdx === -1 || predIdx === -1) {
-      return [];
-    }
-
-    const rows: SavedPredictionRow[] = [];
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      const cols = line.split(',');
-      const series = cols[seriesIdx]?.trim();
-      const date = cols[dateIdx]?.trim();
-      const actual = parseFloat(cols[actualIdx]);
-      const pred = parseFloat(cols[predIdx]);
-
-      if (series && date && !isNaN(actual) && !isNaN(pred) && actual > 0) {
-        rows.push({
-          series,
-          target_start: date,
-          actual,
-          incumbent_served: pred,
-        });
-      }
-    }
-
-    cachedCsvData = rows;
-    return rows;
-  } catch (err) {
-    console.error('Failed to load saved_predictions.csv:', err);
+  if (seriesIdx === -1 || dateIdx === -1 || actualIdx === -1 || predIdx === -1) {
     return [];
   }
+
+  const rows: SavedPredictionRow[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const cols = line.split(',');
+    const series = cols[seriesIdx]?.trim();
+    const date = cols[dateIdx]?.trim();
+    const actual = parseFloat(cols[actualIdx]);
+    const pred = parseFloat(cols[predIdx]);
+
+    if (series && date && !isNaN(actual) && !isNaN(pred) && actual > 0) {
+      rows.push({
+        series,
+        target_start: date,
+        actual,
+        incumbent_served: pred,
+      });
+    }
+  }
+
+  return rows;
 }
+
+const readSavedPredictions = createSavedHistoryArtifactReader({
+  statFile: (filePath) => fs.statSync(filePath, { bigint: true }),
+  readText: (filePath) => fs.readFileSync(filePath, 'utf-8'),
+  parse: parseSavedPredictions,
+  onError: (error) => console.error('Failed to load saved_predictions.csv:', error),
+});
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -68,7 +64,8 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'name parameter is required' }, { status: 400 });
   }
 
-  const allRows = loadSavedPredictions();
+  const filePath = path.join(process.cwd(), 'artifacts/accuracy/saved_predictions.csv');
+  const allRows = readSavedPredictions(filePath);
   const matched = allRows.filter((r) => {
     const s = r.series.toLowerCase();
     const matchesName = s.includes(name);
@@ -94,5 +91,5 @@ export async function GET(request: Request) {
     product: name,
     variant: variant || 'Standard',
     points: sortedPoints,
-  });
+  }, { headers: { 'Cache-Control': 'no-store' } });
 }
