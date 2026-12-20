@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import re
 import stat
 import time
 from urllib.parse import urljoin, urlsplit
+from zipfile import ZIP_STORED, ZipFile
 
 from .pdf_detector import DA_PRICE_MONITORING_PAGE, USER_AGENT, _DA_HOSTS, extract_daily_index_links
 from .utils import extract_date_from_url
@@ -103,8 +106,8 @@ def _require_new_destination(value):
     raise ValueError("Staging destination already exists; nothing was replaced")
 
 
-def collect(requested, destination, *, fetch=_fetch, inspect_pdf=_read_provenance):
-    target = _require_new_destination(destination)
+def _download_exact(requested, fetch):
+    """Transport and index selection only. A filename does not attest the PDF's contents."""
     index, listing_url = fetch(DA_PRICE_MONITORING_PAGE, listing=True)
     _official_url(listing_url, listing=True)
     links = extract_daily_index_links(index.decode("utf-8"), requested, requested)
@@ -117,6 +120,12 @@ def collect(requested, destination, *, fetch=_fetch, inspect_pdf=_read_provenanc
     pdf, downloaded_url = fetch(listed_url, listing=False)
     if _official_url(downloaded_url, listing=False).path != path:
         raise ValueError("Downloaded PDF is not the selected source path")
+    return index, listing_url, listed_url, pdf, downloaded_url
+
+
+def collect(requested, destination, *, fetch=_fetch, inspect_pdf=_read_provenance):
+    target = _require_new_destination(destination)
+    index, listing_url, listed_url, pdf, downloaded_url = _download_exact(requested, fetch)
     printed, pages = inspect_pdf(pdf, requested)
     if printed != requested or type(pages) is not int or pages < 1:
         raise ValueError("PDF evidence does not match the exact requested report date")
@@ -143,21 +152,95 @@ def collect(requested, destination, *, fetch=_fetch, inspect_pdf=_read_provenanc
     return manifest
 
 
+@contextmanager
+def _quarantine_target(destination):
+    # Anchor every part to a directory handle; don't follow aliases or replace an existing file.
+    # On Windows even a drive letter can denote a network share: refuse before path probes.
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise ValueError("Raw capture requires a private local POSIX directory; offline plans work on all platforms")
+    raw = os.fspath(destination)
+    if (not isinstance(raw, str) or not raw.startswith("/") or raw.startswith("//")
+            or "\\" in raw or ":" in raw or ".." in raw.split("/") or not raw.endswith(".quarantine.zip")):
+        raise ValueError("Choose a new absolute .quarantine.zip path in a private local POSIX directory")
+    target = Path(raw)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open("/", flags)
+    try:
+        for part in (*target.parent.parts[1:], None):
+            try:
+                os.stat(".git", dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("Keep raw captures outside Git worktrees")
+            if part is not None:
+                child = os.open(part, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+        info = os.fstat(parent)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("Choose a private local parent directory you own (mode 0700)")
+        try:
+            os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Quarantine destination already exists; nothing was replaced")
+        yield parent, target.name
+    finally:
+        os.close(parent)
+
+
+def quarantine(requested, destination, *, fetch=None):
+    """Retain unreviewed original bytes without invoking PDF or price parsing or creating a staging receipt."""
+    with _quarantine_target(destination) as (parent, filename):
+        index, listing_url, listed_url, pdf, downloaded_url = _download_exact(requested, _fetch if fetch is None else fetch)
+        retrieved = datetime.now(timezone.utc).isoformat()
+        if not pdf.startswith(b"%PDF-"):
+            raise ValueError("Downloaded bytes do not have a PDF signature")
+        sources = {"source-index.bin": index, "source-pdf.bin": pdf}
+        record = {
+            "format": "da-dpi-raw-quarantine-v1", "status": "quarantined_unverified",
+            "requested_report_date": requested.isoformat(), "date_evidence": "listing_filename_only",
+            "printed_report_date": None, "published_at": None, "retrieved_at_utc": retrieved,
+            "listing_url": listing_url, "listed_pdf_url": listed_url, "download_url": downloaded_url,
+            "files": {name: {"bytes": len(body), "sha256": sha256(body).hexdigest()}
+                      for name, body in sources.items()},
+            "checked_cells_or_units": False, "parsed_prices": False, "approved_for_ingestion": False,
+        }
+        # Inert members and a separate schema keep this out of strict receipt/price consumers.
+        # Build before claiming the filename. A truncated file is not a complete record.
+        with BytesIO() as bundle:
+            with ZipFile(bundle, "w", compression=ZIP_STORED) as archive:
+                for name, body in sources.items():
+                    archive.writestr(name, body)
+                archive.writestr("QUARANTINE.json", json.dumps(record, indent=2, sort_keys=True) + "\n")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(filename, flags, 0o600, dir_fd=parent), "wb") as out:
+                out.write(bundle.getbuffer())
+        return record
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--report-date", required=True, metavar="YYYY-MM-DD")
-    cli.add_argument("--destination", required=True, type=Path, help="new directory within a trusted local staging root")
+    cli.add_argument("--destination", required=True,
+                     help="new strict staging directory, or new .quarantine.zip for raw-only capture")
     cli.add_argument("--collect", action="store_true", help="explicitly authorize this one official download and local staging")
+    cli.add_argument("--quarantine-only", action="store_true", help="raw evidence only; never validates or admits prices")
     args = cli.parse_args()
     try:
         requested = date.fromisoformat(args.report_date)
         if requested.isoformat() != args.report_date:
             raise ValueError("Provide one ISO report date (YYYY-MM-DD)")
         if args.collect:
-            result = collect(requested, args.destination)
+            capture = quarantine if args.quarantine_only else collect
+            result = capture(requested, args.destination)
         else:
             result = {"status": "plan_only", "requested_report_date": requested.isoformat(),
                       "source_index": DA_PRICE_MONITORING_PAGE, "network_requests": 0, "writes": 0}
+            if args.quarantine_only:
+                result["mode"] = "raw_quarantine_only"
     except (ValueError, OSError, RuntimeError, HTTPException) as error:
         cli.exit(1, f"DA staging stopped: {error}\n")
     print(json.dumps(result, indent=2, sort_keys=True))
