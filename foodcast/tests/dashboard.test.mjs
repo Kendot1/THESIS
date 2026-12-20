@@ -13,13 +13,20 @@ function loadModule(file, imports = {}) {
   });
   const exports = {};
   vm.runInNewContext(outputText, {
-    exports, process, console, Response, URL, Deno: { env: { get: () => '' } },
+    exports, process, console, Response, URL, fetch: () => { throw new Error('Unexpected network request'); }, Deno: { env: { get: () => '' } },
     require: (name) => {
       if (Object.hasOwn(imports, name)) return imports[name];
       throw new Error(`Unexpected eager import: ${name}`);
     },
   });
   return exports;
+}
+
+function loadData() {
+  return loadModule('app/lib/data.ts', {
+    './rolling-periods.ts': loadModule('app/lib/rolling-periods.ts'),
+    './news-source.ts': loadModule('app/lib/news-source.ts'),
+  });
 }
 
 function edgeHandler(resolveQuery) {
@@ -41,6 +48,9 @@ function edgeHandler(resolveQuery) {
   loadModule('../supabase/functions/foodcast/index.ts', {
     'https://deno.land/std@0.168.0/http/server.ts': { serve: fn => { handler = fn; } },
     'https://esm.sh/@supabase/supabase-js@2.42.0': { createClient: () => client },
+    './upstream.ts': loadModule('../supabase/functions/foodcast/upstream.ts', {
+      'https://esm.sh/@supabase/supabase-js@2.42.0': { createClient: () => client },
+    }),
     './dashboard.ts': loadModule('../supabase/functions/foodcast/dashboard.ts'),
     './forecast.ts': loadModule('../supabase/functions/foodcast/forecast.ts'),
     './status.ts': loadModule('../supabase/functions/foodcast/status.ts'),
@@ -66,7 +76,7 @@ test('forecast status route serves saved metrics without reading observed prices
 });
 
 test('forecast accuracy metric is the validated within-five-percent rate', () => {
-  const { verifiedPredictionSuccess } = loadModule('app/lib/data.ts');
+  const { verifiedPredictionSuccess } = loadData();
   const metrics = {
     evaluation_source: 'chronological_validation',
     success_definition: 'absolute_percentage_error_at_most_tolerance',
@@ -89,8 +99,12 @@ test('product endpoint supplies immutable forecast origin and model required by 
     const data = {
       products: [{ id: 'lettuce', name: 'Lettuce', variant: 'Romaine', origin: 'Local', unit: 'kg', category: 'Vegetables' }],
       food_prices: [1, 2].map(day => ({ ...identity, report_date: `2026-10-0${day}`, price_index: 283.26 })),
-      forecast_runs: { id: 'vintage-a', model_run_id: 'model-a', metrics: {} },
-      forecast_values: [{ product_id: 'lettuce', prediction_date: '2026-10-03', predicted_price: 287.90 }],
+      forecast_runs: { id: 'vintage-a', model_run_id: 'model-a', metrics: {
+        forecast_products: { lettuce: { source: 'model', origin_date: '2026-10-02' } },
+      } },
+      forecast_values: Array.from({ length: 7 }, (_, i) => ({ product_id: 'lettuce',
+        prediction_date: `2026-10-0${3 + i}`, predicted_price: 287.90 + i,
+      })),
     }[query.table];
     assert.ok(data, `unexpected table ${query.table}`);
     return { data, error: null };
@@ -100,10 +114,14 @@ test('product endpoint supplies immutable forecast origin and model required by 
   const [product] = await response.json();
   assert.equal(product.forecastOriginDate, '2026-10-02');
   assert.equal(product.forecastModelRunId, 'model-a');
-  assert.equal(product.forecastData.at(-1).predicted, 287.90);
+  assert.equal(product.forecastSource, 'model');
+  assert.equal(product.forecastData.at(-1).predicted, 293.90);
   assert.equal(queries.find(q => q.table === 'forecast_values').filters.run_id, 'vintage-a');
-  const { forecastHorizonPoints } = loadModule('app/lib/data.ts');
-  assert.equal(forecastHorizonPoints(product.forecastData, product.forecastOriginDate, 'daily')[0].predicted, 287.90);
+  const { forecastHorizonPoints } = loadData();
+  const daily = forecastHorizonPoints(product.forecastData, product.forecastOriginDate, 'daily');
+  assert.equal(daily.length, 7);
+  assert.equal(daily[0].predicted, 287.90);
+  assert.equal(daily.at(-1).date, '2026-10-09');
 });
 
 test('news remains readable before the additive provenance migration is installed', async () => {
@@ -119,7 +137,7 @@ test('news remains readable before the additive provenance migration is installe
 });
 
 test('dashboard projection preserves card/search fields and excludes chart data', () => {
-  const { toDashboardProduct } = loadModule('app/lib/data.ts');
+  const { toDashboardProduct } = loadData();
   const expected = {
     id: 'rice-1', name: 'Rice', category: 'Grains', image: '/rice.jpg',
     variant: 'Premium', origin: 'Local', currentPrice: 0, predictedPrice: 55, unit: 'kg',
@@ -163,17 +181,26 @@ test('dashboard SWR cache is isolated and retries empty server fallback only', a
 
 test('summary API caches successful responses and exposes failures for SWR retry', async () => {
   let products = [{ id: 'rice-1' }];
+  let unavailable = false;
   const route = loadModule('app/api/dashboard/products/route.ts', {
-    '../../../lib/data': { fetchDashboardProducts: async () => products },
+    '../../../lib/data': { fetchDashboardProducts: async () => {
+      if (unavailable) throw new Error('Synthetic upstream failure');
+      return products;
+    } },
   });
   const success = await route.GET();
   assert.equal(success.status, 200);
   assert.deepEqual(await success.json(), products);
-  assert.match(success.headers.get('cache-control'), /no-store/);
+  assert.equal(success.headers.get('cache-control'), 'public, s-maxage=120, stale-while-revalidate=300');
   products = [];
+  const empty = await route.GET();
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), []);
+  unavailable = true;
   const failure = await route.GET();
   assert.equal(failure.status, 503);
-  assert.equal(failure.headers.get('cache-control'), null);
+  assert.equal(failure.headers.get('cache-control'), 'no-store, max-age=0');
+  assert.equal(failure.headers.get('retry-after'), '30');
 });
 
 test('forecast selection excludes expired dates and returns point prices without intervals', () => {

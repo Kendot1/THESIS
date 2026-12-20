@@ -18,7 +18,9 @@ const weeklyPoints = Array.from({ length: 4 }, (_, i) => {
   const date = days => new Date(Date.parse(origin + 'T00:00:00Z') + days * 86400000).toISOString().slice(0, 10);
   return { ...weeklyPoint, date: date((i + 1) * 7), target_period_start: date(i * 7 + 1), target_period_end: date((i + 1) * 7), forecast_step: i + 1 };
 });
-const rollingMonth = { ...monthlyPoint, date: '2026-10-27', target_period_start: '2026-09-28', target_period_end: '2026-10-27', covered_days: 30, period_days: 30 };
+// Published rolling_daily7_weekly4_monthly30_v2: the monthly value includes the origin day.
+const rollingMonth = { ...monthlyPoint, name: 'Sep 27–Oct 26 · 30/30 forecast days',
+  date: '2026-10-26', target_period_start: origin, target_period_end: '2026-10-26', covered_days: 30, period_days: 30 };
 const data = [...dailyPoints, ...weeklyPoints, rollingMonth];
 const product = { id: productId, forecastSource: 'model', forecastOriginDate: origin,
   forecastModelRunId: 'model-a', lastActualDate: origin, forecastData: data };
@@ -34,7 +36,7 @@ function status(changes = {}) {
 test('rolling leads are valid dates, while chart periods come from exact stored bounds', () => {
   assert.equal(forecastTargetDate(origin, 'daily'), '2026-09-28');
   assert.equal(forecastTargetDate(origin, 'weekly'), '2026-10-04');
-  assert.equal(forecastTargetDate(origin, 'monthly'), '2026-10-27');
+  assert.equal(forecastTargetDate(origin, 'monthly'), '2026-10-26');
   assert.deepEqual(forecastHorizonPoints([...data].reverse(), origin, 'weekly'), weeklyPoints);
   assert.deepEqual(forecastHorizonPoints(data, origin, 'monthly'), [rollingMonth]);
   assert.deepEqual(forecastHorizonPoints(data, origin, 'daily'), dailyPoints.slice(0, 7));
@@ -42,22 +44,22 @@ test('rolling leads are valid dates, while chart periods come from exact stored 
   assert.deepEqual(forecastHorizonPoints(data, undefined, 'monthly'), []);
 });
 
-test('literal November 9 and clamped month-end/leap targets', () => {
+test('published 30-day monthly bounds are inclusive across month, leap-day, and year boundaries', () => {
   assert.equal(forecastTargetDate('2026-11-09', 'daily'), '2026-11-10');
   assert.equal(forecastTargetDate('2026-11-09', 'weekly'), '2026-11-16');
-  assert.equal(forecastTargetDate('2026-11-09', 'monthly'), '2026-12-09');
-  for (const [origin, start, end] of [
-    ['2027-01-31', '2027-02-01', '2027-02-28'],
-    ['2028-01-31', '2028-02-01', '2028-02-29'],
-    ['2028-02-29', '2028-03-01', '2028-03-29'],
-    ['2026-11-30', '2026-12-01', '2026-12-30'],
-    ['2026-12-31', '2027-01-01', '2027-01-31'],
+  assert.equal(forecastTargetDate('2026-11-09', 'monthly'), '2026-12-08');
+  for (const [origin, end, nextDay] of [
+    ['2027-01-31', '2027-03-01', '2027-02-01'],
+    ['2028-01-31', '2028-02-29', '2028-02-01'],
+    ['2028-02-29', '2028-03-29', '2028-03-01'],
+    ['2026-11-30', '2026-12-29', '2026-12-01'],
+    ['2026-12-31', '2027-01-29', '2027-01-01'],
   ]) {
     assert.equal(forecastTargetDate(origin, 'monthly'), end);
     const saved = { date: end, name: 'Saved', actual: null, predicted: 123.45,
-      horizon: 'monthly', target_period_start: start, target_period_end: end };
+      horizon: 'monthly', target_period_start: origin, target_period_end: end, covered_days: 30, period_days: 30 };
     assert.deepEqual(forecastHorizonPoints([saved], origin, 'monthly'), [saved]);
-    assert.equal(forecastHorizonPoints([{ ...saved, target_period_start: origin }], origin, 'monthly').length, 0);
+    assert.equal(forecastHorizonPoints([{ ...saved, target_period_start: nextDay }], origin, 'monthly').length, 0);
   }
 });
 

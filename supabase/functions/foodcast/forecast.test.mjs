@@ -54,13 +54,15 @@ test('charts persisted weekly and monthly points with full period bounds and par
     ['2026-10-26', '2026-11-01', 2, 7, 129.5],
   ]);
   assert.equal(weekly[4].date, '2026-10-27');
-  assert.match(weekly[4].name, /partial/);
+  assert.match(weekly[4].name, /partial \(2\/7 forecast days\)/);
+  assert.doesNotMatch(weekly[0].name, /partial/);
   assert.deepEqual(monthly.map(point => [point.target_period_start, point.target_period_end,
     point.covered_days, point.period_days, point.predicted]), [
     ['2026-09-01', '2026-09-30', 3, 30, 102],
     ['2026-10-01', '2026-10-31', 27, 31, 117],
   ]);
   assert.equal(monthly[1].date, '2026-10-27');
+  assert.match(monthly[1].name, /partial \(27\/31 forecast days\)/);
 });
 
 test('daily path alone cannot be relabeled or averaged into weekly and monthly forecasts', () => {

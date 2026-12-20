@@ -1,5 +1,5 @@
-import { rollingPeriods } from './rolling-periods';
-import { localNewsEnabled, isAbsCbnArticle } from './news-source';
+import { rollingPeriods } from './rolling-periods.ts';
+import { localNewsEnabled, isAbsCbnArticle } from './news-source.ts';
 
 export const DEFAULT_PRODUCT_IMAGE = "https://images.unsplash.com/photo-1610348725531-843dff563e2c?auto=format&fit=crop&q=80&w=800";
 

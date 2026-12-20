@@ -89,7 +89,7 @@ class ExternalContextBuildTests(unittest.TestCase):
         self.assertFalse(r["ncr_supply_relationship_verified"])
 
     def test_build_is_repeatable_and_missingness_is_explicit(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "build"
             coverage = build(self.capture, out)
             first = {p.name: p.read_bytes() for p in out.iterdir()}
@@ -101,7 +101,7 @@ class ExternalContextBuildTests(unittest.TestCase):
             self.assertEqual(coverage["missing_reference_cutoffs"], 17)
 
     def test_existing_outputs_are_preserved(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "build"
             out.mkdir()
             path = out / "observations.json"
@@ -112,7 +112,7 @@ class ExternalContextBuildTests(unittest.TestCase):
             self.assertEqual(len(list(out.iterdir())), 1)
 
     def test_tampered_source_and_path_escape_rejected(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = copy.deepcopy(self.manifest)
             manifest["records"] = [manifest["records"][0]]

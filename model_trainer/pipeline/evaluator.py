@@ -2,14 +2,28 @@
 Model evaluation and per-product / per-category metric tracking.
 """
 
-import pandas as pd
+from math import isfinite
+from typing import Dict
+
 import numpy as np
-from typing import Dict, List
+import pandas as pd
 
 from utils.logger import get_logger
 from utils.metrics import compute_all_metrics
 
 log = get_logger(__name__)
+
+
+def _report_record(record: Dict) -> Dict:
+    """Keep unavailable numeric scores null without altering row counts."""
+    return {
+        key: None if isinstance(value, (float, np.floating)) and not isfinite(value) else value
+        for key, value in record.items()
+    }
+
+
+def _format_report_score(value: float | None, precision: int, suffix: str = "") -> str:
+    return "N/A" if value is None else f"{value:.{precision}f}{suffix}"
 
 
 class ModelEvaluator:
@@ -73,7 +87,10 @@ class ModelEvaluator:
             metrics["n_samples"] = len(group)
             results.append(metrics)
 
-        return pd.DataFrame(results).sort_values("mape", ascending=True)
+        result_df = pd.DataFrame(results)
+        if not result_df.empty:
+            result_df = result_df.sort_values("mape", ascending=True)
+        return result_df
 
     def evaluate_per_horizon(
         self,
@@ -111,16 +128,21 @@ class ModelEvaluator:
         y_true = df[actual_col].values
         y_pred = df[pred_col].values
 
+        overall = _report_record(self.evaluate_overall(y_true, y_pred))
+        per_product = self.evaluate_per_product(df, pred_col, actual_col).to_dict("records")
+        per_category = self.evaluate_per_category(df, pred_col, actual_col).to_dict("records")
         report = {
-            "overall": self.evaluate_overall(y_true, y_pred),
-            "per_product": self.evaluate_per_product(df, pred_col, actual_col).to_dict("records"),
-            "per_category": self.evaluate_per_category(df, pred_col, actual_col).to_dict("records"),
+            "overall": overall,
+            "per_product": [_report_record(record) for record in per_product],
+            "per_category": [_report_record(record) for record in per_category],
             "n_total_samples": len(df),
             "n_products": df["product_name"].nunique(),
         }
 
         log.info(
-            f"Evaluation report: Overall RMSE={report['overall']['rmse']:.4f}, "
-            f"MAE={report['overall']['mae']:.4f}, MAPE={report['overall']['mape']:.2f}%"
+            "Evaluation report: Overall RMSE=%s, MAE=%s, MAPE=%s",
+            _format_report_score(overall["rmse"], 4),
+            _format_report_score(overall["mae"], 4),
+            _format_report_score(overall["mape"], 2, "%"),
         )
         return report
