@@ -283,6 +283,8 @@ class PredictionWriter:
             raise ValueError("Invalid or duplicate daily forecast dates")
         if any(pd.isna(d) for d in dates) or not np.isfinite(points).all():
             raise ValueError("Invalid daily forecast dates or values")
+        if any(d <= origin for d in dates):
+            raise ValueError("A rolling forecast path must contain only dates after its issue origin")
         by_date = dict(zip(dates, points))
         origin_rows = series.loc[pd.to_datetime(series.report_date).dt.normalize() == origin]
         if not origin_rows.empty:

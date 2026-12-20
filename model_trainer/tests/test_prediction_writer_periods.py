@@ -1,4 +1,9 @@
+import contextlib
+import io
+import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -172,6 +177,54 @@ class TestPredictionWriterPeriods(unittest.TestCase):
         self.assertEqual(missing_anchor["covered_days"], 29)
         self.assertTrue(missing_anchor["unavailable"])
         self.assertIsNone(missing_anchor["predicted_price"])
+
+
+    def test_rolling_rows_do_not_relabel_an_older_forecast_path(self):
+        issue = pd.Timestamp("2026-12-20")
+        dates = pd.date_range(issue, periods=30)  # First target of a Dec 19 forecast.
+        history = pd.DataFrame({"report_date": [issue], "price_index": [np.nan]})
+        with self.assertRaisesRegex(ValueError, "after its issue origin"):
+            PredictionWriter._production_rows(
+                "fictional", dates, np.arange(1.0, 31.0), issue, history, {})
+
+    def test_preview_forecasts_only_series_within_the_configured_fill_limit(self):
+        from main import cmd_preview
+        issue = pd.Timestamp("2026-12-20")
+        clean = pd.DataFrame([
+            dict(product_category="Fictional", product_name=name, product_variant="Fixture",
+                 origin="Fixture", unit="kg", report_date=issue - pd.Timedelta(days=age),
+                 observed_price=50.0, price_index=50.0, is_observed=True)
+            for name, age in (("At limit", 2), ("Too old", 3))
+        ])
+        args = SimpleNamespace(data="fictional.csv", through=None, product="", limit=5,
+                               horizon="weekly")
+        output = io.StringIO()
+        with patch("main._read_data", return_value=clean), \
+                patch("data.preprocessor.DataPreprocessor.validate", return_value=clean), \
+                patch("pipeline.rolling_periods.manila_today", return_value=issue.date()), \
+                patch("config.settings.get_settings", return_value=SimpleNamespace(max_fill_days=2)), \
+                patch("models.registry.ModelRegistry.get") as registry, \
+                contextlib.redirect_stdout(output):
+            bundle = registry.return_value.load_all.return_value
+            bundle.run_id = "fixture"
+            engine = bundle.engine
+            engine._prepare.side_effect = lambda series, *_: series.product_name.iloc[0]
+
+            def paths(items, horizon):
+                dates = pd.date_range(issue + pd.Timedelta(days=1), periods=horizon)
+                return [SimpleNamespace(dates=dates, point=np.full(horizon, 50.0), anchor=50.0)
+                        for _ in items]
+
+            engine.forecast_many.side_effect = paths
+            cmd_preview(args)
+        report = json.loads(output.getvalue())
+        self.assertFalse(report["published"])
+        self.assertEqual(engine._prepare.call_count, 1)
+        engine.forecast_many.assert_called_once_with(["At limit"], 30)
+        self.assertEqual([item["series"]["product_name"] for item in report["series"]], ["At limit"])
+        self.assertEqual(len(report["failures"]), 1)
+        self.assertIn("Too old", report["failures"][0]["series"])
+        self.assertIn("max_fill_days", report["failures"][0]["error"])
 
 
 if __name__ == "__main__":

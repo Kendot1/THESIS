@@ -157,6 +157,7 @@ def cmd_check(_args):
 
 def cmd_preview(args):
     """Generate local forecasts without resolving product IDs or publishing."""
+    from config.settings import get_settings
     from data.fetcher import DataFetcher
     from data.preprocessor import DataPreprocessor, SERIES_KEY
     from features.builder import FeatureBuilder
@@ -169,7 +170,8 @@ def cmd_preview(args):
     issue_origin = pd.Timestamp(manila_today())
     clean = DataPreprocessor().validate(raw)
     clean = clean.loc[pd.to_datetime(clean.report_date) <= issue_origin].copy()
-    clean = PredictionWriter._extend_inputs_to_origin(clean, issue_origin, 7)
+    clean = PredictionWriter._extend_inputs_to_origin(
+        clean, issue_origin, get_settings().max_fill_days)
     registry = ModelRegistry.get().load_all()
     query = (args.product or "").casefold()
     results, failures = [], []
@@ -188,6 +190,8 @@ def cmd_preview(args):
     prepared, metadata = [], []
     for key, series in selected:
         try:
+            if not np.isfinite(series.price_index.iloc[-1]):
+                raise ValueError("No observed price within max_fill_days of forecast origin")
             category = str(key[0])
             origin = issue_origin
             market = market_groups.get(category)
@@ -199,7 +203,7 @@ def cmd_preview(args):
         except (ValueError, FileNotFoundError) as exc:
             failures.append({"series": "||".join(map(str, key)), "error": str(exc)})
     try:
-        forecasts = registry.engine.forecast_many(prepared, 30)
+        forecasts = registry.engine.forecast_many(prepared, 30) if prepared else []
     except (ValueError, FileNotFoundError) as exc:
         forecasts = []
         failures.extend({"series": "||".join(map(str, key)), "error": str(exc)} for key, _ in metadata)
