@@ -47,6 +47,11 @@ jobs:
       - name: Test news publication metadata (fixtures only)
         working-directory: scraper
         run: python -B -m unittest -v test_publication_time
+      - name: Test raw DA and ABS-CBN source staging (offline fixtures only)
+        run: >-
+          python -B -S -m unittest -v
+          scraper.test_quarantine_da_pdf
+          scraper.test_stage_abs_cbn_article
 
   frontend_tests:
     runs-on: ubuntu-latest
