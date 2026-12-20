@@ -55,6 +55,7 @@ function PredictContent({ initialProducts }: PredictProps) {
   const [featuredIndex, setFeaturedIndex] = useState(0);
   const [featuredHorizon, setFeaturedHorizon] = useState<ForecastHorizon>("daily");
   const [isHoveringFeatured, setIsHoveringFeatured] = useState(false);
+  const [isInspectingBacktest, setIsInspectingBacktest] = useState(false);
 
   // Swipe gesture support for mobile/touch screens
   const touchStartX = useRef<number | null>(null);
@@ -149,14 +150,14 @@ function PredictContent({ initialProducts }: PredictProps) {
   }, [products]);
 
   useEffect(() => {
-    if (isHoveringFeatured || featuredItems.length <= 1) return;
+    if (isHoveringFeatured || isInspectingBacktest || featuredItems.length <= 1) return;
 
     const timer = setInterval(() => {
       setFeaturedIndex((prev) => (prev + 1) % featuredItems.length);
     }, 5000);
 
     return () => clearInterval(timer);
-  }, [isHoveringFeatured, featuredItems.length]);
+  }, [isHoveringFeatured, isInspectingBacktest, featuredItems.length]);
 
   const scrollToAllMarkets = () => {
     allMarketsRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -206,25 +207,9 @@ function PredictContent({ initialProducts }: PredictProps) {
     if (!featuredProduct) return;
     let cancelled = false;
     const productId = featuredProduct.id;
-    Promise.all([
-      fetchProductPriceHistory(featuredProduct),
-      fetch(`/api/forecast/saved-history?name=${encodeURIComponent(featuredProduct.name)}&variant=${encodeURIComponent(featuredProduct.variant || '')}`)
-        .then(res => res.ok ? res.json() : null)
-        .catch(() => null)
-    ])
-      .then(([points, savedHistory]) => {
-        if (cancelled) return;
-        const savedMap = new Map<string, number>();
-        if (savedHistory && Array.isArray(savedHistory.points)) {
-          savedHistory.points.forEach((p: { date: string; predicted: number }) => {
-            if (p.date && p.predicted != null) savedMap.set(p.date, p.predicted);
-          });
-        }
-        const merged = (points || []).map(pt => ({
-          ...pt,
-          predicted: pt.predicted ?? savedMap.get(pt.date) ?? null,
-        }));
-        setFeaturedHistory({ productId, points: merged });
+    fetchProductPriceHistory(featuredProduct)
+      .then(points => {
+        if (!cancelled) setFeaturedHistory({ productId, points });
       })
       .catch(() => { if (!cancelled) setFeaturedHistory(null); });
     return () => { cancelled = true; };
@@ -651,6 +636,8 @@ function PredictContent({ initialProducts }: PredictProps) {
                   </div>
                   <ForecastChart
                     data={featuredChartData}
+                    backtestProduct={useCurrentAverage ? undefined : featuredProduct}
+                    onBacktestActiveChange={setIsInspectingBacktest}
                     forecastOriginDate={featuredChartOrigin}
                     period={featuredHorizon}
                     showGrid={true}

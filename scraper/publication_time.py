@@ -5,6 +5,7 @@ from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 
 def _iso_metadata(raw: Any) -> dict[str, str | None] | None:
@@ -27,7 +28,7 @@ def _iso_metadata(raw: Any) -> dict[str, str | None] | None:
 
 
 def publication_metadata(metadata: dict | None, html: str | None, url: str | None) -> dict:
-    """Return source timing fields; date-only evidence never becomes midnight UTC."""
+    """Keep coarse source dates separate; conflicting exact times remain unknown."""
     candidates: list[tuple[Any, str]] = []
     metadata = metadata or {}
     if metadata.get("published_at"):
@@ -41,12 +42,15 @@ def publication_metadata(metadata: dict | None, html: str | None, url: str | Non
              "article_published_meta"),
             (r'"datePublished"\s*:\s*"([^"]+)"', "json_ld_date_published"),
         ):
-            match = re.search(pattern, html, re.I)
-            if match:
+            for match in re.finditer(pattern, html, re.I):
                 candidates.append((match.group(1), source))
 
     if url:
-        match = re.search(r"/(\d{4})/(\d{1,2})/(\d{1,2})/", url)
+        try:
+            path = urlsplit(url).path
+        except ValueError:
+            path = ""
+        match = re.search(r"/(\d{4})/(\d{1,2})/(\d{1,2})/", path)
         if match:
             year, month, day = (int(part) for part in match.groups())
             try:
@@ -54,10 +58,19 @@ def publication_metadata(metadata: dict | None, html: str | None, url: str | Non
             except ValueError:
                 pass
 
+    unknown = {"published_at": None, "published_date": None,
+               "publication_precision": "unknown", "publication_source": "unknown"}
+    resolved = []
     for raw, source in candidates:
         parsed = _iso_metadata(raw)
         if parsed is not None:
-            return {**parsed, "publication_source": source}
+            resolved.append({**parsed, "publication_source": source})
 
-    return {"published_at": None, "published_date": None,
-            "publication_precision": "unknown", "publication_source": "unknown"}
+    precise = [item for item in resolved if item["published_at"] is not None]
+    if precise:
+        first = datetime.fromisoformat(precise[0]["published_at"])
+        if any(datetime.fromisoformat(item["published_at"]) != first for item in precise[1:]):
+            # Preserve the reason for callers that have a weaker visible-date fallback.
+            return {**unknown, "publication_conflict": True}
+        return precise[0]
+    return resolved[0] if resolved else unknown

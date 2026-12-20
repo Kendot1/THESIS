@@ -16,6 +16,7 @@ from data.snapshot import (
     SNAPSHOT_FILE as SOURCE_SNAPSHOT_FILE,
     capture_snapshot,
 )
+from evaluation.development_pairs import exact_development_population
 from features.builder import (CausalFeatureState, PEER_PRODUCT_KEY,
                               PRODUCT_VARIANT_KEY,
                               FeatureBuilder, usable_targets)
@@ -190,11 +191,6 @@ class TrainingPipeline:
                 "Candidate recalibration is disabled while the final holdout score is pending")
         parent_dir = self.store.runs / run_id
         metadata = json.loads((parent_dir / "metadata.json").read_text(encoding="utf-8"))
-        parent_test = dict(metadata["metrics"]["test"]["ensemble"])
-        if "within_5_php_accuracy_pct" not in parent_test:
-            saved_test = parent_dir / "test_forecasts.csv"
-            if saved_test.exists():
-                parent_test = self._metrics(pd.read_csv(saved_test), "ensemble")
         run_dir = self.store.begin_run()
         for name in ["categorical_mappings.json", "lightgbm_model.txt",
                      "lightgbm_meta.json", "lstm_model.pt", "lstm_meta.json",
@@ -209,7 +205,8 @@ class TrainingPipeline:
                 raise ValueError(f"Parent source snapshot is corrupt: {name}")
             shutil.copy2(parent_dir / name, run_dir / name)
         validation = pd.read_csv(parent_dir / "validation_forecasts.csv")
-        test = pd.read_csv(parent_dir / "test_forecasts.csv")
+        test = pd.read_csv(parent_dir / "test_forecasts.csv", float_precision="round_trip")
+        parent_forecasts = test.copy()
         path_frames = {}
         for name in ("validation_paths.csv", "test_paths.csv"):
             path = parent_dir / name
@@ -230,9 +227,13 @@ class TrainingPipeline:
         names = ["ensemble", "lstm", "lgbm", "persistence", "seasonal7", "moving_average7"]
         metrics["validation"] = {name: self._metrics(validation, name) for name in names}
         metrics["test"] = {name: self._metrics(test, name) for name in names}
-        beats_persistence = self._beats_persistence(metrics["test"])
-        beats_parent = self._improves_all_by(
-            metrics["test"]["ensemble"], parent_test, .05)
+        beats_persistence = (
+            self._development_rows_match(test, test, reference_prediction="persistence")
+            and self._beats_persistence(metrics["test"]))
+        beats_parent = (
+            self._development_rows_match(test, parent_forecasts)
+            and self._improves_all_by(metrics["test"]["ensemble"],
+                                      self._metrics(parent_forecasts, "ensemble"), .05))
         # A parent may be older/weaker than the currently active model. Saved
         # forecasts permit comparison only when their evaluation windows match.
         champion = None
@@ -250,19 +251,14 @@ class TrainingPipeline:
                 == metadata.get('metrics', {}).get('evaluation_stride_days')
                 and active.get('metrics', {}).get('evaluation_origin_policy')
                 == metadata.get('metrics', {}).get('evaluation_origin_policy'))
-            beats_champion = (
-                self._improves_all_by(
-                    metrics['test']['ensemble'], active['metrics']['test']['ensemble'], .05)
+            active_test = (
+                self._matched_saved_ensemble(test, active_path / "test_forecasts.csv")
                 if comparable else None)
-            if comparable and beats_champion is False:
-                stored_metrics = active.get("metrics", {}).get("test", {}).get("ensemble", {})
-                saved_test = active_path / "test_forecasts.csv"
-                if ("within_5_php_accuracy_pct" not in stored_metrics and saved_test.exists()
-                        and len(pd.read_csv(saved_test)) == stored_metrics.get("n")):
-                    active_test = self._metrics(pd.read_csv(saved_test), "ensemble")
-                    beats_champion = self._improves_all_by(
-                        metrics["test"]["ensemble"], active_test, .05)
-            champion = {'run_id': active_path.name, 'same_evaluation_window': comparable}
+            beats_champion = (
+                self._improves_all_by(metrics["test"]["ensemble"], active_test, .05)
+                if active_test is not None else None)
+            champion = {'run_id': active_path.name, 'same_evaluation_window': comparable,
+                        'same_scored_rows': active_test is not None}
         development_passed = bool(
             beats_persistence and beats_parent and beats_champion is True)
         # Saved retrospective forecasts have been used for repeated development.
@@ -785,6 +781,21 @@ class TrainingPipeline:
                                    frame.anchor.to_numpy())
 
     @staticmethod
+    def _development_rows_match(candidate, reference, reference_prediction="ensemble"):
+        return exact_development_population(
+            candidate.to_dict("records"), reference.to_dict("records"),
+            right_prediction=reference_prediction)
+
+    def _matched_saved_ensemble(self, candidate, path):
+        try:
+            reference = pd.read_csv(path, float_precision="round_trip")
+        except (OSError, ValueError):
+            return None
+        if not self._development_rows_match(candidate, reference):
+            return None
+        return self._metrics(reference, "ensemble")
+
+    @staticmethod
     def _targets_met(metrics):
         mape = metrics.get("mape")
         accuracy = metrics.get("within_5_php_accuracy_pct")
@@ -909,8 +920,9 @@ class TrainingPipeline:
                 "Model fit source cutoff is after the first validation forecast origin")
 
     def _active_champion_metrics(self, clean, test, fingerprint, split,
-                                 source_availability_cutoffs=None):
-        """Evaluate the active model on the candidate's test window when needed."""
+                                 source_availability_cutoffs=None, *,
+                                 candidate_forecasts):
+        """Compare only exact retrospective score rows, not merely the test window."""
         try:
             active_dir = self.store.active_path()
         except FileNotFoundError:
@@ -923,23 +935,14 @@ class TrainingPipeline:
                 and active_stride == self.cfg.evaluation_stride
                 and metadata.get("metrics", {}).get("evaluation_origin_policy")
                 == EVALUATION_ORIGIN_POLICY):
-            stored_metrics = metadata.get("metrics", {}).get("test", {}).get("ensemble", {})
-            if "within_5_php_accuracy_pct" in stored_metrics:
-                return {
-                    "run_id": active_dir.name,
-                    "ensemble": stored_metrics,
-                    "evaluation": "reused_identical_frozen_test",
-                }
-            saved_test = active_dir / "test_forecasts.csv"
-            if (saved_test.exists()
-                    and len(pd.read_csv(saved_test)) == stored_metrics.get("n")):
-                forecasts = pd.read_csv(saved_test)
-                if {"actual", "ensemble"}.issubset(forecasts.columns):
-                    return {
-                        "run_id": active_dir.name,
-                        "ensemble": self._metrics(forecasts, "ensemble"),
-                        "evaluation": "recomputed_from_identical_saved_test_rows",
-                    }
+            paired = self._matched_saved_ensemble(
+                candidate_forecasts, active_dir / "test_forecasts.csv")
+            return {
+                "run_id": active_dir.name,
+                "ensemble": paired,
+                "evaluation": ("matched_saved_development_rows" if paired is not None
+                               else "saved_development_rows_unverified"),
+            }
 
         try:
             builder = FeatureBuilder(active_dir).load()
@@ -960,10 +963,12 @@ class TrainingPipeline:
                 forecasts.series.to_numpy(), forecasts.moving_average7.to_numpy())
         except (ValueError, FileNotFoundError) as exc:
             raise RuntimeError("Cannot evaluate the active champion; promotion is blocked") from exc
+        paired = self._development_rows_match(candidate_forecasts, forecasts)
         return {
             "run_id": active_dir.name,
-            "ensemble": self._metrics(forecasts, "ensemble"),
-            "evaluation": "backtested_on_candidate_frozen_test",
+            "ensemble": self._metrics(forecasts, "ensemble") if paired else None,
+            "evaluation": ("matched_development_replay_rows" if paired
+                           else "development_replay_rows_unverified"),
         }
 
     def _train(self, raw, activate=True, source_as_of=False, fit_source_cutoff=None,
@@ -1540,9 +1545,13 @@ class TrainingPipeline:
         fingerprint = self._fingerprint(raw)
         champion = self._active_champion_metrics(
             clean, test, fingerprint, split,
-            source_availability_cutoffs=source_availability_cutoffs)
+            source_availability_cutoffs=source_availability_cutoffs,
+            candidate_forecasts=test_forecasts)
+        persistence_comparable = self._development_rows_match(
+            test_forecasts, test_forecasts, reference_prediction="persistence")
         beats_baseline, beats_champion, development_passed = self._promotion_decision(
-            metrics["test"], champion["ensemble"] if champion else None)
+            metrics["test"], champion["ensemble"] if champion else None,
+            persistence_comparable=persistence_comparable)
         # This function creates and inspects an internal chronological split.
         # Re-running it cannot turn that reused development data into a final
         # holdout. Stage the bundle until independent final evidence is reviewed.
@@ -1603,9 +1612,10 @@ class TrainingPipeline:
             test_metrics["ensemble"], test_metrics["persistence"])
 
     @staticmethod
-    def _promotion_decision(test_metrics, champion_metrics=None):
-        """Development comparison only; this does not authorize activation."""
-        beats_persistence = TrainingPipeline._beats_persistence(test_metrics)
+    def _promotion_decision(test_metrics, champion_metrics=None, *, persistence_comparable=True):
+        """Compare development metrics after the caller checks their row populations."""
+        beats_persistence = (
+            persistence_comparable and TrainingPipeline._beats_persistence(test_metrics))
         beats_champion = (
             None if champion_metrics is None else
             TrainingPipeline._improves_all_by(

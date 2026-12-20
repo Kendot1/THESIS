@@ -8,6 +8,7 @@ const nextConfig = (phase: string): NextConfig => ({
   reactCompiler: true,
   outputFileTracingIncludes: {
     '/api/forecast/confidence': ['./artifacts/picp/**/*'],
+    '/api/forecast/backtest': ['./artifacts/accuracy/saved_predictions.csv'],
     '/*': ['./artifacts/accuracy/saved_predictions.csv'],
   },
   experimental: {

@@ -250,6 +250,8 @@ class NewsScraper:
         """Range uses publisher timing in Manila, never URL or crawl date."""
         if not self.start_date:
             return None
+        if publication.get('publication_conflict'):
+            return 'conflicting_publication_timestamps'
         from datetime import date, timedelta
         if publication.get('publication_source', 'unknown') in {'unknown', 'url_date'}:
             return 'unknown_publication'
@@ -731,7 +733,8 @@ class NewsScraper:
         # Extract title and image
         title = ""
         publication = publication_metadata(result.metadata, result.html, result.url or url)
-        if self.start_date and publication['publication_source'] in {'unknown', 'url_date'}:
+        if (self.start_date and not publication.get('publication_conflict')
+                and publication['publication_source'] in {'unknown', 'url_date'}):
             # Visible Published text is publisher evidence; URL dates are not.
             visible = re.search(r'Published\s+([A-Za-z]+\s+\d{1,2},?\s+\d{4})(?:\s+(\d{1,2}:\d{2}\s*[AP]M)\s+PHT)?', result.markdown)
             if visible:
