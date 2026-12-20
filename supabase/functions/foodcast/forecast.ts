@@ -7,6 +7,12 @@ export interface PredictionRow {
   prediction_date: string;
   predicted_price: number;
   forecast_origin_date?: string | null;
+  forecast_horizon?: "daily" | "weekly" | "monthly" | null;
+  target_period_start?: string | null;
+  target_period_end?: string | null;
+  forecast_step?: number | null;
+  covered_days?: number | null;
+  period_days?: number | null;
   confidence_score?: number | null;
   confidence_level?: string | null;
 }
@@ -153,6 +159,83 @@ export function selectFuturePredictions(
     if (contiguous.length === horizon) break;
   }
   return contiguous;
+}
+
+export const PUBLICATION_DAILY_DAYS = 7;
+
+export type ForecastAvailability = "current" | "stale" | "unavailable";
+
+export function manilaIssueDay(now: Date): string {
+  return new Date(now.getTime() + 8 * 3600000).toISOString().slice(0, 10);
+}
+
+/**
+ * A publication is immutable: a later observation cannot advance its origin.
+ * A run without tied per-product rows is not an issued model forecast.
+ */
+export function publishedModelVintage(
+  saved: { source?: unknown; origin_date?: unknown } | null | undefined,
+  run: { model_run_id?: unknown; generated_at?: unknown } | null | undefined,
+  rows: PredictionRow[],
+  lastRecordedDate: string,
+  now: Date,
+): { availability: ForecastAvailability; origin: string; daily: NormalizedPrediction[] } {
+  const unavailable = { availability: "unavailable" as const, origin: "", daily: [] };
+  const timestamp = now.getTime();
+  const recorded = dateOnly(lastRecordedDate);
+  if (!Number.isFinite(timestamp) || !isIsoDate(recorded)) return unavailable;
+
+  const today = manilaIssueDay(now);
+  const origin = typeof saved?.origin_date === "string" ? saved.origin_date : "";
+  const published = typeof run?.generated_at === "string" ? Date.parse(run.generated_at) : NaN;
+  if (saved?.source !== "model" || !isIsoDate(origin) || origin > today || recorded > today
+    || typeof run?.model_run_id !== "string" || !run.model_run_id.trim()
+    || !Number.isFinite(published) || published > timestamp
+    || new Date(published + 8 * 3600000).toISOString().slice(0, 10) < origin) return unavailable;
+
+  const issueRows = rows.filter(row => row.forecast_origin_date === origin && row.forecast_horizon === "daily");
+  const matched: PredictionRow[] = [];
+  for (let step = 1; step <= PUBLICATION_DAILY_DAYS; step++) {
+    const date = addUtcDays(origin, step);
+    const choices = issueRows.filter(row => row.forecast_step === step || row.prediction_date === date);
+    if (choices.length !== 1) return unavailable;
+    const row = choices[0];
+    if (row.prediction_date !== date || row.forecast_step !== step
+      || row.target_period_start !== date || row.target_period_end !== date
+      || row.covered_days !== 1 || row.period_days !== 1) return unavailable;
+    matched.push(row);
+  }
+  const daily = selectFuturePredictions(matched, origin, PUBLICATION_DAILY_DAYS);
+  if (daily.length !== PUBLICATION_DAILY_DAYS) return unavailable;
+  return { availability: origin === today && recorded <= origin ? "current" : "stale", origin, daily };
+}
+
+/** Exact saved publication period shape from the serving contract. */
+export function publishedPeriodRows(
+  rows: StoredPeriodPrediction[],
+  origin: string,
+): StoredPeriodPrediction[] {
+  if (!isIsoDate(origin)) return [];
+  const admitted = selectSavedPeriodPredictions(rows, origin, true);
+  const result: StoredPeriodPrediction[] = [];
+  for (const horizon of ["weekly", "monthly"] as const) {
+    const count = horizon === "weekly" ? 4 : 1;
+    const days = horizon === "weekly" ? 7 : 30;
+    const group: StoredPeriodPrediction[] = [];
+    for (let step = 1; step <= count; step++) {
+      const start = addUtcDays(origin, horizon === "weekly" ? (step - 1) * 7 + 1 : 0);
+      const end = addUtcDays(start, days - 1);
+      const matching = admitted.filter(row => row.forecast_horizon === horizon
+        && (row.forecast_step === step || row.prediction_date === end));
+      if (matching.length !== 1) break;
+      const row = matching[0];
+      if (row.forecast_step !== step || row.prediction_date !== end || row.target_period_start !== start
+        || row.target_period_end !== end || row.covered_days !== days || row.period_days !== days) break;
+      group.push(row);
+    }
+    if (group.length === count) result.push(...group);
+  }
+  return result;
 }
 
 export function meanFirstWeek(predictions: NormalizedPrediction[], fallback: number): number {

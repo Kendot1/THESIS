@@ -46,10 +46,11 @@ import ScrollReveal from "../components/ScrollReveal";
 import ConfidenceGauge from "../components/ConfidenceGauge";
 import { Product as ProductType, ForecastDataPoint, fetchNews, fetchProductPriceHistory, DEFAULT_PRODUCT_IMAGE, formatRelativeAge, formatScheduledDaRefreshAge, ForecastHorizon, forecastHorizonPoints, productValidationReliability } from "../lib/data";
 import { useLanguage } from "../lib/i18n/LanguageContext";
-import { useClock, useForecastStatus, useProducts, useNews } from "../lib/hooks";
+import { useClock, usePublicationClock, useForecastStatus, useProducts, useNews } from "../lib/hooks";
 import { encryptId, decryptId } from "../../lib/idCipher";
 import { getInheritedTags } from "../lib/tags";
-import { marketAnalysisForecasts } from "../lib/market-analysis";
+import { forecastChange, forecastChartData, forecastDisplay } from "../lib/forecast-display";
+import ForecastTiming from "../components/ForecastTiming";
 import type { StagingForecast } from "../research-model-test/staging";
 import { selectLocalResearch, researchChartPoints } from "../lib/local-model";
 
@@ -129,6 +130,7 @@ export default function Product({
   const { data: newsList = [] } = useNews(10);
   const { data: forecastStatus } = useForecastStatus();
   const now = useClock();
+  const publicationClock = usePublicationClock();
   const product = useMemo(() => historicalPreview ?? products.find((p) => p.id === id) ?? null, [historicalPreview, products, id]);
 
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
@@ -138,7 +140,7 @@ export default function Product({
   // Fetch AI Reasoning manually on button click to save tokens
   const activeAnalysis = useRef(0);
   const generateAnalysis = async () => {
-    if (!product || historicalPreview || researchMode) return;
+    if (!product || !canAnalyze || !publishedOutlook?.recorded) return;
     const analysisPrice = displayedForecasts[0]?.predicted_price;
     if (analysisPrice == null || !Number.isFinite(analysisPrice)) return;
     const selection = ++activeAnalysis.current;
@@ -152,9 +154,9 @@ export default function Product({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           productName: product.variant && product.variant !== "Standard" ? `${product.name} (${product.variant})` : product.name,
-          currentPrice: product.currentPrice,
+          currentPrice: publishedOutlook.recorded.value,
           predictedPrice: analysisPrice,
-          newsContext: `Forecast horizon: ${chartPeriod}; origin: ${dailyAverageMode ? researchOrigin : (product.lastActualDate && product.forecastOriginDate && product.lastActualDate > product.forecastOriginDate ? product.lastActualDate : (product.forecastOriginDate ?? product.lastActualDate))}; target: ${displayedForecasts[0]?.periodLabel ?? displayedForecasts[0]?.date}.\n${newsContext || "No recent news available."}`,
+          newsContext: `Forecast horizon: ${chartPeriod}; origin: ${publishedOutlook.issuedOrigin}; target: ${displayedForecasts[0]?.periodLabel ?? displayedForecasts[0]?.date}.\n${newsContext || "No recent news available."}`,
           language: language,
         }),
       });
@@ -236,6 +238,7 @@ export default function Product({
   }, [product, variants, smartAlternatives, products]);
 
   const [chartPeriod, setChartPeriod] = useState<ForecastHorizon>("daily");
+  const [isInspectingBacktest, setIsInspectingBacktest] = useState(false);
   const selectedHorizon = chartPeriod;
   const [chartHistory, setChartHistory] = useState<{
     productId: string;
@@ -283,6 +286,13 @@ export default function Product({
       || horizonOrder[left.horizon ?? "daily"] - horizonOrder[right.horizon ?? "daily"]);
   }, [product, chartHistory]);
 
+  const publishedOutlook = useMemo(() => product
+    ? forecastDisplay(product, chartPeriod, publicationClock, chartData) : null,
+  [product, chartPeriod, publicationClock, chartData]);
+  const weeklyOutlook = useMemo(() => product
+    ? forecastDisplay(product, "weekly", publicationClock, chartData) : null,
+  [product, publicationClock, chartData]);
+
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [isOriginDropdownOpen, setIsOriginDropdownOpen] = useState(false);
   // Both visible controls select the same forecast contract.
@@ -297,6 +307,8 @@ export default function Product({
   const researchName = researchMode ? (rollingResearch ? "Rolling June fixed 50/50 hybrid" : "Calendar hybrid") : "Daily model average";
   const freshHybrid = dailyAverageMode;
   const useExperimental = researchMode || freshHybrid;
+  const canAnalyze = !historicalPreview && !useExperimental && !isInspectingBacktest
+    && publishedOutlook?.status === "current" && publishedOutlook.recorded != null;
 
   const [researchResult, setResearchResult] = useState<{ productId: string; vintage: string; predictions: StagingForecast[]; forecast_origin?: string; model_origin?: string; model_run?: string; contract?: string; source?: string; error?: string } | null>(null);
   const researchOrigin = dailyAverageMode ? researchResult?.forecast_origin : rollingResearch ? "2025-11-28" : "2026-01-01";
@@ -306,7 +318,7 @@ export default function Product({
     window.addEventListener("popstate", syncSelection);
     return () => window.removeEventListener("popstate", syncSelection);
   }, [localResearchEnabled, encryptedId]);
-  useEffect(() => { activeAnalysis.current += 1; setIsAnalyzing(false); setAiReasoning(null); setExpandedDate(null); }, [id, researchMode, chartPeriod]);
+  useEffect(() => { activeAnalysis.current += 1; setIsAnalyzing(false); setAiReasoning(null); setExpandedDate(null); }, [id, researchMode, chartPeriod, canAnalyze, publishedOutlook?.issuedOrigin]);
   // Carry an explicit selector choice through every product link, including cards.
   const preserveModelNavigation = (event: React.MouseEvent<HTMLElement>) => {
     if (!localResearchEnabled) return;
@@ -322,8 +334,8 @@ export default function Product({
     }
   };
   const researchRows = researchResult?.productId === product?.id && researchResult?.vintage === (dailyAverageMode ? "fresh" : "historical") ? researchResult?.predictions ?? [] : [];
-  // Keep recorded daily observations on every tab, not historical period means.
-  // The chart excludes observations after the forecast origin.
+  // Research and archive data keep their own vintage. A published chart gets
+  // only the recorded history and the verified saved points for this horizon.
   const selectedChartData = useExperimental
     ? [
       ...(freshHybrid ? chartData
@@ -331,7 +343,7 @@ export default function Product({
         .map(point => ({ ...point, predicted: null })) : []),
       ...researchChartPoints(researchRows),
     ]
-    : chartData;
+    : !historicalPreview && publishedOutlook ? forecastChartData(chartData, publishedOutlook) : chartData;
   const researchObservedAnchor = selectedChartData
     .filter(point => (point.horizon ?? 'daily') === 'daily' && point.actual != null
       && Number.isFinite(point.actual) && researchOrigin && point.date <= researchOrigin)
@@ -364,71 +376,18 @@ export default function Product({
         }));
     }
     if (historicalPreview) return analysisHorizon === 'daily' ? historicalPreview.dailyForecast.map(row => ({...row, periodLabel: row.date})) : [];
-    const forecasts = marketAnalysisForecasts(product, analysisHorizon)
-      .map(point => ({
+    const points = publishedOutlook?.points ?? [];
+    return points.map((point, index) => {
+      const earlier = index === 0 ? publishedOutlook?.recorded?.value ?? null : points[index - 1].predicted;
+      return {
         date: point.date,
-        predicted_price: point.predicted!,
-        periodLabel: point.target_period_start && point.target_period_end ? rollingPeriodLabel(point.target_period_start, point.target_period_end, analysisHorizon, language) : null,
-      }));
-
-    forecasts.sort((left, right) => left.date.localeCompare(right.date));
-
-    // Compare each forecast with the latest earlier value at the same cadence.
-    // Actuals take precedence when an earlier predicted period has since been observed.
-    const valuesByDate = new Map<string, { date: string; actual: number | null; predicted: number | null }>();
-    const rememberValue = (date: string, actual: number | null, predicted: number | null) => {
-      if ((!Number.isFinite(actual) || actual == null) && (!Number.isFinite(predicted) || predicted == null)) return;
-      const existing = valuesByDate.get(date) ?? { date, actual: null, predicted: null };
-      if (actual != null && Number.isFinite(actual)) existing.actual = actual;
-      if (predicted != null && Number.isFinite(predicted)) existing.predicted = predicted;
-      valuesByDate.set(date, existing);
-    };
-    product.forecastData
-      .filter(point => point.horizon === analysisHorizon || (!point.horizon && analysisHorizon === "daily"))
-      .forEach(point => rememberValue(point.date, point.actual, point.predicted));
-    if (analysisHorizon === "daily" && product.lastActualDate) {
-      rememberValue(product.lastActualDate, product.currentPrice, null);
-    }
-    forecasts.forEach(forecast => rememberValue(forecast.date, null, forecast.predicted_price));
-    const periodValues = [...valuesByDate.values()].sort((left, right) => left.date.localeCompare(right.date));
-    const periodName = analysisHorizon === "daily" ? "day" : analysisHorizon === "weekly" ? "week" : "month";
-    const periodNameTl = analysisHorizon === "daily" ? "araw" : analysisHorizon === "weekly" ? "linggo" : "buwan";
-    let valueIndex = 0;
-    let previousValue: (typeof periodValues)[number] | null = null;
-
-    return forecasts.map(forecast => {
-      while (valueIndex < periodValues.length && periodValues[valueIndex].date < forecast.date) {
-        previousValue = periodValues[valueIndex];
-        valueIndex += 1;
-      }
-
-      const previousPrice = previousValue?.actual ?? previousValue?.predicted ?? null;
-      let reasoning: string;
-      if (previousPrice == null || !Number.isFinite(previousPrice) || previousPrice <= 0) {
-        reasoning = language === "tl"
-          ? "Wala pang naunang presyo para maikumpara rito."
-          : "There isn't an earlier price to compare with yet.";
-      } else {
-        const change = Number((forecast.predicted_price - previousPrice).toFixed(2));
-        const isRecordedValue = previousValue?.actual != null && Number.isFinite(previousValue.actual);
-        const previousDescription = language === "tl"
-          ? isRecordedValue ? "huling naitalang presyo" : `forecast para sa nakaraang ${periodNameTl}`
-          : isRecordedValue ? "last reported price" : `previous ${periodName}'s forecast`;
-
-        if (language === "tl") {
-          reasoning = change === 0
-            ? `Halos kapareho ito ng ${previousDescription} na ₱${previousPrice.toFixed(2)}.`
-            : `Mas ${change > 0 ? "mataas" : "mababa"} nang ₱${Math.abs(change).toFixed(2)} ang forecast na ito kumpara sa ${previousDescription} na ₱${previousPrice.toFixed(2)}.`;
-        } else {
-          reasoning = change === 0
-            ? `This is about the same as the ${previousDescription} of ₱${previousPrice.toFixed(2)}.`
-            : `This forecast is ₱${Math.abs(change).toFixed(2)} ${change > 0 ? "higher" : "lower"} than the ${previousDescription} of ₱${previousPrice.toFixed(2)}.`;
-        }
-      }
-
-      return { ...forecast, reasoning };
+        predicted_price: point.predicted,
+        periodLabel: rollingPeriodLabel(point.target_period_start!, point.target_period_end!, analysisHorizon, language),
+        reasoning: forecastExplanation(point.predicted, earlier, analysisHorizon, index === 0,
+          point.target_period_start!, point.target_period_end!, false, language),
+      };
     });
-  }, [product, analysisHorizon, language, researchMode, freshHybrid, useExperimental, researchResult, researchObservedAnchor]);
+  }, [product, analysisHorizon, language, useExperimental, dailyAverageMode, historicalPreview, researchResult, researchObservedAnchor, publishedOutlook]);
 
   /* ─── Slider Logic (Predict style) ──────────── */
   const sliderRef = useRef<HTMLDivElement>(null);
@@ -546,32 +505,19 @@ export default function Product({
   }
 
   const combinedName = product.variant && product.variant !== "Standard" ? `${product.name} (${product.variant})` : product.name;
-  const isUp = product.predictedPrice >= product.currentPrice;
-  const hasModelForecast = product.forecastSource === "model";
-  const horizonForecastPoints = marketAnalysisForecasts(product, selectedHorizon);
-  const weeklyForecastPoint = dailyAverageMode ? researchChartPoints(researchRows).find(row => row.horizon === 'weekly') : marketAnalysisForecasts(
-    product,
-    "weekly",
-  )[0];
-  const weeklyChangePercent = !researchMode && hasModelForecast
-    && Number.isFinite(product.currentPrice) && product.currentPrice > 0
-    && weeklyForecastPoint?.predicted != null && Number.isFinite(weeklyForecastPoint.predicted)
-    ? ((weeklyForecastPoint.predicted - product.currentPrice) / product.currentPrice) * 100
-    : null;
+  const isCurrentForecast = !historicalPreview && !useExperimental && !isInspectingBacktest
+    && publishedOutlook?.status === "current";
+  const researchWeekly = dailyAverageMode ? researchChartPoints(researchRows).find(row => row.horizon === "weekly")?.predicted : null;
+  const researchDelta = (price: number | null | undefined) => price != null && researchObservedAnchor
+    ? (price - researchObservedAnchor) / researchObservedAnchor * 100 : null;
+  const weeklyChangePercent = dailyAverageMode ? researchDelta(researchWeekly)
+    : !historicalPreview && !useExperimental && !isInspectingBacktest && weeklyOutlook
+    ? forecastChange(weeklyOutlook) : null;
   const weeklyChangeIsUp = weeklyChangePercent != null && weeklyChangePercent >= 0;
-  const firstDailyForecast = product.dailyForecast?.find(forecast =>
-    forecast.date > (product.lastActualDate ?? "")
-      && Number.isFinite(forecast.predicted_price)
-      && forecast.predicted_price > 0,
-  );
-  const outlookForecastPrice = dailyAverageMode ? displayedForecasts[0]?.predicted_price ?? null : selectedHorizon === "daily"
-    ? firstDailyForecast?.predicted_price ?? horizonForecastPoints[0]?.predicted ?? null
-    : horizonForecastPoints[0]?.predicted ?? null;
-  const outlookChangePercent = !researchMode && hasModelForecast
-    && Number.isFinite(product.currentPrice) && product.currentPrice > 0
-    && outlookForecastPrice != null && Number.isFinite(outlookForecastPrice)
-    ? ((outlookForecastPrice - product.currentPrice) / product.currentPrice) * 100
-    : null;
+  const outlookChangePercent = dailyAverageMode ? researchDelta(displayedForecasts[0]?.predicted_price)
+    : isCurrentForecast && publishedOutlook ? forecastChange(publishedOutlook) : null;
+  const outlookSentiment = outlookChangePercent == null ? null
+    : outlookChangePercent > 1 ? "Bullish" : outlookChangePercent < -1 ? "Bearish" : "Neutral";
   // Movements within one percent are presented as a stable outlook.
   const outlookIsRising = outlookChangePercent != null && outlookChangePercent > 1;
   const outlookIsFalling = outlookChangePercent != null && outlookChangePercent < -1;
@@ -580,22 +526,22 @@ export default function Product({
 
 
   const sentimentIcon =
-    product.sentiment === "Bullish" ? (
+    outlookSentiment === "Bullish" ? (
       <TrendingUp className="w-4 h-4" />
-    ) : product.sentiment === "Bearish" ? (
+    ) : outlookSentiment === "Bearish" ? (
       <TrendingDown className="w-4 h-4" />
     ) : (
       <Minus className="w-4 h-4" />
     );
 
   const sentimentColor =
-    product.sentiment === "Bullish"
+    outlookSentiment === "Bullish"
       ? "text-price-up bg-price-up/10"
-      : product.sentiment === "Bearish"
+      : outlookSentiment === "Bearish"
         ? "text-price-down bg-price-down/10"
         : "text-gray-600 bg-gray-100";
 
-  const trendLabel = product.sentiment === "Bullish" ? t("priceRising") : product.sentiment === "Bearish" ? t("priceDropping") : t("stable");
+  const trendLabel = outlookSentiment === "Bullish" ? t("priceRising") : outlookSentiment === "Bearish" ? t("priceDropping") : t("stable");
 
 
   const uniqueOrigins = Array.from(new Set(variants.map(v => v.origin || "Local")));
@@ -684,10 +630,10 @@ export default function Product({
                     <div className="flex-1 flex flex-col justify-center sm:justify-start min-w-0">
                       {/* Badges */}
                       <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 mb-1.5 sm:mb-3">
-                        <span className={`inline-flex items-center gap-1 text-[8px] sm:text-[10px] font-bold px-2 sm:px-3 py-1 rounded-full shadow-lg ${sentimentColor} backdrop-blur-md`}>
+                        {isCurrentForecast && outlookSentiment && <span className={`inline-flex items-center gap-1 text-[8px] sm:text-[10px] font-bold px-2 sm:px-3 py-1 rounded-full shadow-lg ${sentimentColor} backdrop-blur-md`}>
                           {sentimentIcon}
                           {trendLabel}
-                        </span>
+                        </span>}
                         <span className="text-[8px] sm:text-[10px] font-bold text-accent bg-accent/10 px-2 sm:px-3 py-1 rounded-full border border-accent/20">
                           {t(product.category)}
                         </span>
@@ -1039,17 +985,22 @@ export default function Product({
                       </div>
                     </div>
 
+                    {publishedOutlook && <ForecastTiming view={publishedOutlook} t={t} unit={product.unit}
+                      mode={isInspectingBacktest ? "archive" : historicalPreview || useExperimental ? "research" : "published"} />}
                     <div className="relative" data-testid="forecast-chart-series" data-horizon={chartPeriod}
                       data-values={JSON.stringify(useExperimental ? displayedForecasts.map(row => ({ start: row.periodLabel, value: row.predicted_price })) : null)}>
                       <ForecastChart
                         data={selectedChartData}
                         backtestProduct={historicalPreview || useExperimental ? undefined : product}
+                        onBacktestActiveChange={setIsInspectingBacktest}
                         forecastContract={researchMode && !rollingResearch ? "calendar_research" : "rolling"}
                         showGrid
                         showLegend
                         productName={product.variant && product.variant !== "Standard" ? `${product.name} (${product.variant})` : product.name}
                         period={chartPeriod}
-                        forecastOriginDate={useExperimental ? researchOrigin : hasModelForecast ? (product.lastActualDate && product.forecastOriginDate && product.lastActualDate > product.forecastOriginDate ? product.lastActualDate : product.forecastOriginDate) : undefined}
+                        forecastOriginDate={useExperimental ? researchOrigin : historicalPreview
+                          ? historicalPreview.forecastOriginDate
+                          : publishedOutlook?.status === "current" ? publishedOutlook.issuedOrigin ?? undefined : undefined}
                       />
                     </div>
                   </div>
@@ -1084,15 +1035,17 @@ export default function Product({
                         </div>
                       </div>
                       <div className="flex min-w-0 flex-col items-end max-w-full sm:max-w-[55%]">
-                        <ForecastConfidenceBadge historicalPicp context={{commodityId:product.id,category:product.category,name:product.name,variant:product.variant,origin:product.origin,unit:product.unit,
+                        {(isCurrentForecast || dailyAverageMode) && <ForecastConfidenceBadge historicalPicp context={{commodityId:product.id,category:product.category,name:product.name,variant:product.variant,origin:product.origin,unit:product.unit,
                           modelId:dailyAverageMode && researchResult?.productId===product.id ? researchResult.model_run??'' : useExperimental ? '' : product.forecastModelRunId??'',
                           route:dailyAverageMode ? 'model' : useExperimental ? 'unverified_research' : product.forecastSource??'',
                           contractId:dailyAverageMode ? researchResult?.contract??ROLLING_CONTRACT : ROLLING_CONTRACT,horizon:chartPeriod,lead:1,
-                          targetStart:researchRows.filter(r=>r.horizon===chartPeriod).sort((a,b)=>a.lead-b.lead)[0]?.target_start??(!useExperimental ? (marketAnalysisForecasts(product,chartPeriod)[0]?.target_period_start ?? marketAnalysisForecasts(product,chartPeriod)[0]?.date ?? '') : ''),targetEnd:researchRows.filter(r=>r.horizon===chartPeriod).sort((a,b)=>a.lead-b.lead)[0]?.target_end??(!useExperimental ? (marketAnalysisForecasts(product,chartPeriod)[0]?.target_period_end ?? marketAnalysisForecasts(product,chartPeriod)[0]?.date ?? '') : ''),targetStatistic:chartPeriod==='daily'?'daily_price':chartPeriod==='weekly'?'rolling_7day_mean':'rolling_30day_mean',
-                          forecastOrigin:dailyAverageMode && researchResult?.productId===product.id ? researchResult.forecast_origin??'' : product.forecastOriginDate??'',
-                          modelOrigin:dailyAverageMode && researchResult?.productId===product.id ? researchResult.model_origin??'' : (!useExperimental ? (product.lastActualDate ?? product.forecastOriginDate ?? '') : ''),
+                          targetStart:useExperimental ? researchRows.filter(r=>r.horizon===chartPeriod).sort((a,b)=>a.lead-b.lead)[0]?.target_start??'' : publishedOutlook?.points[0]?.target_period_start??'',
+                          targetEnd:useExperimental ? researchRows.filter(r=>r.horizon===chartPeriod).sort((a,b)=>a.lead-b.lead)[0]?.target_end??'' : publishedOutlook?.points[0]?.target_period_end??'',
+                          targetStatistic:chartPeriod==='daily'?'daily_price':chartPeriod==='weekly'?'rolling_7day_mean':'rolling_30day_mean',
+                          forecastOrigin:dailyAverageMode && researchResult?.productId===product.id ? researchResult.forecast_origin??'' : publishedOutlook?.issuedOrigin??'',
+                          modelOrigin:dailyAverageMode && researchResult?.productId===product.id ? researchResult.model_origin??'' : '',
                           leadStart:dailyAverageMode && researchResult?.productId===product.id && researchResult.forecast_origin && researchResult.model_origin ? Math.round((Date.parse(researchResult.forecast_origin)-Date.parse(researchResult.model_origin))/86400000)+1 : 1,
-                          leadEnd:dailyAverageMode && researchResult?.productId===product.id && researchResult.forecast_origin && researchResult.model_origin ? Math.round((Date.parse(researchResult.forecast_origin)-Date.parse(researchResult.model_origin))/86400000)+(chartPeriod==='daily'?1:chartPeriod==='weekly'?7:30) : chartPeriod==='daily'?1:chartPeriod==='weekly'?7:30}} />
+                          leadEnd:dailyAverageMode && researchResult?.productId===product.id && researchResult.forecast_origin && researchResult.model_origin ? Math.round((Date.parse(researchResult.forecast_origin)-Date.parse(researchResult.model_origin))/86400000)+(chartPeriod==='daily'?1:chartPeriod==='weekly'?7:30) : chartPeriod==='daily'?1:chartPeriod==='weekly'?7:30}} />}
                       </div>
                     </div>
 
@@ -1103,7 +1056,10 @@ export default function Product({
                           {t("marketReasoning")}
                         </h3>
                         <div className="bg-gray-50 rounded-2xl p-6 border border-gray-100 h-full relative">
-                          {isAnalyzing ? (
+                          {!canAnalyze ? (
+                            <p className="text-sm text-gray-600">{t(isInspectingBacktest ? "forecastArchiveNotLive"
+                              : historicalPreview || useExperimental ? "forecastResearchNotLive" : "currentForecastUnavailable")}</p>
+                          ) : isAnalyzing ? (
                             <div className="space-y-3 py-2 min-h-[120px]" aria-hidden="true">
                               <div className="h-4 w-full bg-gray-200 rounded-md skeleton-shimmer" />
                               <div className="h-4 w-5/6 bg-gray-200 rounded-md skeleton-shimmer" style={{ animationDelay: "100ms" }} />
@@ -1117,9 +1073,7 @@ export default function Product({
                           ) : (
                             <div className="flex flex-col h-full gap-4 relative min-h-[120px]">
                               <p className="text-sm text-gray-600 leading-relaxed text-justify">
-                                {t("aiFallbackIntro")} <span className="font-bold">{product.variant && product.variant !== "Standard" ? `${t(product.name)} (${t(product.variant)})` : t(product.name)}</span> {t("showsA")}
-                                <span className="font-bold">{(outlookForecastPrice ?? product.predictedPrice) >= product.currentPrice ? t("strongUpward") : t("moderateDownward")}</span> {t("trend")}
-                                {(outlookForecastPrice ?? product.predictedPrice) >= product.currentPrice ? t("supplyConstraints") : t("inflowHarvests")}
+                                {t("forecastAnalysisReady")}
                               </p>
 
                               <button
@@ -1185,9 +1139,9 @@ export default function Product({
                         {/* Scrollable list container - limited to 5 rows and scrollable on mobile, absolute on desktop */}
                         <div className={`flex-1 relative ${mobileForecastExpanded ? "block animate-in fade-in slide-in-from-top-4 duration-300" : "hidden md:block"} min-h-[300px] md:min-h-0`}>
                           <div key={analysisHorizon} aria-live="polite" className="max-h-[300px] overflow-y-auto md:max-h-none md:absolute md:inset-0 space-y-3 scrollbar-hide pr-2">
-                            {displayedForecasts.length === 0 ? (
+                            {isInspectingBacktest || displayedForecasts.length === 0 ? (
                               <p className="rounded-2xl border border-gray-100 bg-gray-50 p-4 text-xs text-gray-500">
-                                {t("forecastPeriodUnavailable")}
+                                {t(isInspectingBacktest ? "forecastArchiveNotLive" : "forecastPeriodUnavailable")}
                               </p>
                             ) : displayedForecasts.map((forecast, i) => {
                               const dateObj = new Date(`${forecast.date}T00:00:00Z`);
@@ -1236,16 +1190,17 @@ export default function Product({
                   <div className="grid grid-cols-2 sm:grid-cols-2 gap-4">
                     {[
                       {
-                        label: t("marketPrice"),
-                        value: `₱${product.currentPrice.toFixed(2)}${product.unit ? ` / ${product.unit}` : ''}`,
+                        label: t("latestFoodcastRecord"),
+                        value: publishedOutlook?.recorded
+                          ? `₱${publishedOutlook.recorded.value.toFixed(2)}${product.unit ? ` / ${product.unit}` : ""}` : "N/A",
                         icon: <BarChart3 className="w-4 h-4" />,
-                        sub: t("liveNCRRate"),
+                        sub: publishedOutlook?.recorded?.date ?? "",
                         color: "text-primary-800",
                         bg: "bg-primary-50/50",
                         border: "border-primary-100",
                       },
                       {
-                        label: t("weeklyChange"),
+                        label: t("weeklyForecastVsRecorded"),
                         value: weeklyChangePercent == null
                           ? "N/A"
                           : `${weeklyChangeIsUp ? "+" : ""}${weeklyChangePercent.toFixed(1)}%`,
@@ -1474,7 +1429,7 @@ export default function Product({
                         variant: p.variant,
                         origin: p.origin,
                         currentPrice: p.currentPrice,
-                        predictedPrice: p.predictedPrice
+                        predictedPrice: forecastDisplay(p, "daily", publicationClock).points[0]?.predicted ?? null
                       });
                     });
 

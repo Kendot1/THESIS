@@ -23,21 +23,20 @@ import Image from "next/image";
 import WaveDivider from "../components/WaveDivider";
 import ScrollReveal from "../components/ScrollReveal";
 import { useLanguage } from "../lib/i18n/LanguageContext";
-import { type DashboardProduct, type ForecastStatus } from "../lib/data";
+import type { ForecastStatus } from "../lib/data";
 import { useHistoricalAccuracy } from "../lib/use-historical-accuracy";
-import { useDashboardProducts, useForecastStatus } from "../lib/hooks";
+import { useForecastStatus } from "../lib/hooks";
 
 
 
 export default function AboutPage({
-  initialProducts,
+  trackedProductCount,
   initialForecastStatus,
 }: {
-  initialProducts: DashboardProduct[];
+  trackedProductCount: number | null;
   initialForecastStatus: ForecastStatus | null;
 }) {
   const { t, language, isTransitioning } = useLanguage();
-  const { data: products = [], error: productsError, isLoading: productsLoading } = useDashboardProducts(initialProducts);
   const { data: forecastStatus } = useForecastStatus(initialForecastStatus);
   const numberFormat = new Intl.NumberFormat(language === "tl" ? "fil-PH" : "en-PH");
   const accuracy = useHistoricalAccuracy();
@@ -45,9 +44,7 @@ export default function AboutPage({
 
   const stats = [
     {
-      value: products.length > 0 || (!productsLoading && !productsError)
-        ? numberFormat.format(products.length)
-        : "—",
+      value: trackedProductCount == null ? "—" : numberFormat.format(trackedProductCount),
       label: t("productsTracked"),
       icon: <BarChart3 className="w-5 h-5" />,
     },

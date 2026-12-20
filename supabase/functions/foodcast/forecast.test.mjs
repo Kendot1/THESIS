@@ -3,6 +3,10 @@ import test from 'node:test';
 import {
   buildForecastSequenceData,
   resolveForecastOrigin,
+  publishedModelVintage,
+  publishedPeriodRows,
+  addUtcDays,
+  PUBLICATION_DAILY_DAYS,
   selectFuturePredictions,
   selectSavedPeriodPredictions,
 } from './forecast.ts';
@@ -134,4 +138,75 @@ test('stored period points follow a current saved origin even if last actual dat
   assert.deepEqual(selectSavedPeriodPredictions(rows, '2026-10-05', true), rows);
   assert.deepEqual(selectSavedPeriodPredictions(rows, '2026-10-12', true), []);
   assert.deepEqual(selectSavedPeriodPredictions(rows, '2026-10-05', false), []);
+});
+
+const publishedOrigin = '2026-12-19';
+const issued = { source: 'model', origin_date: publishedOrigin };
+const publishedRun = { model_run_id: 'synthetic-run', generated_at: '2026-12-19T00:00:00Z' };
+const beforeManilaMidnight = new Date('2026-12-19T15:59:59.999Z');
+const manilaMidnight = new Date('2026-12-19T16:00:00Z');
+const sameVintage = Array.from({ length: 7 }, (_, index) => {
+  const date = addUtcDays(publishedOrigin, index + 1);
+  return { forecast_origin_date: publishedOrigin, forecast_horizon: 'daily', prediction_date: date,
+    target_period_start: date, target_period_end: date, forecast_step: index + 1,
+    covered_days: 1, period_days: 1, predicted_price: 53 + index };
+});
+
+test('issued origin never advances when a later observation arrives', () => {
+  const sameDay = publishedModelVintage(issued, publishedRun, sameVintage, '2026-11-16', beforeManilaMidnight);
+  assert.equal(sameDay.availability, 'current');
+  assert.equal(sameDay.origin, publishedOrigin);
+  assert.equal(sameDay.daily.length, 7);
+  assert.equal(PUBLICATION_DAILY_DAYS, 7);
+  const superseded = publishedModelVintage(issued, publishedRun, sameVintage, '2026-12-20', manilaMidnight);
+  assert.equal(superseded.availability, 'stale');
+  assert.equal(superseded.origin, publishedOrigin);
+  assert.equal(superseded.daily[0].date, '2026-12-20');
+  // The archive becomes stale even if no newer actual is present.
+  assert.equal(publishedModelVintage(issued, publishedRun, sameVintage, '2026-11-16', manilaMidnight).availability, 'stale');
+});
+
+test('unissued, inferred or mixed-origin material cannot certify a forecast', () => {
+  const options = [
+    [undefined, publishedRun, sameVintage],
+    [{ ...issued, source: 'persistence' }, publishedRun, sameVintage],
+    [{ ...issued, origin_date: undefined }, publishedRun, sameVintage],
+    [{ ...issued, origin_date: '2026-12-31' }, publishedRun, sameVintage],
+    [issued, { ...publishedRun, model_run_id: '', }, sameVintage],
+    [issued, { ...publishedRun, generated_at: '2026-12-31T01:00:00Z' }, sameVintage],
+    [issued, { ...publishedRun, generated_at: '2026-12-18T01:00:00Z' }, sameVintage],
+    [issued, publishedRun, [{ ...sameVintage[0], forecast_origin_date: '2026-12-18' }]],
+    [issued, publishedRun, [{ ...sameVintage[0], forecast_origin_date: null }]],
+    [issued, publishedRun, [...sameVintage, ...sameVintage]],
+  ];
+  for (const [product, run, rows] of options) {
+    const actual = publishedModelVintage(product, run, rows, '2026-12-19', beforeManilaMidnight);
+    assert.deepEqual(actual, { availability: 'unavailable', origin: '', daily: [] });
+  }
+});
+
+test('a live publication requires seven exact daily rows; an untyped row or gapped sequence does not publish', () => {
+  const extra = { ...sameVintage[6], prediction_date: '2026-12-27', forecast_step: 8,
+    target_period_start: '2026-12-27', target_period_end: '2026-12-27' };
+  for (const broken of [sameVintage.slice(0, 1), sameVintage.slice(0, 6),
+    sameVintage.filter(row => row.forecast_step !== 2).concat(extra),
+    [{ ...sameVintage[0], forecast_horizon: null }, ...sameVintage.slice(1)],
+    [{ ...sameVintage[0], target_period_start: '2026-12-19' }, ...sameVintage.slice(1)]]) {
+    assert.equal(publishedModelVintage(issued, publishedRun, broken, publishedOrigin, beforeManilaMidnight).availability, 'unavailable');
+  }
+});
+
+test('published period groups reject partial, missing and wrong-anchor means without aggregation', () => {
+  const period = (horizon, step, lower, upper) => ({
+    forecast_origin_date: publishedOrigin, forecast_horizon: horizon, forecast_step: step,
+    prediction_date: addUtcDays(publishedOrigin, upper), predicted_price: 59,
+    target_period_start: addUtcDays(publishedOrigin, lower), target_period_end: addUtcDays(publishedOrigin, upper),
+    covered_days: upper - lower + 1, period_days: upper - lower + 1,
+  });
+  const four = Array.from({ length: 4 }, (_, i) => period('weekly', i + 1, i * 7 + 1, i * 7 + 7));
+  const month = period('monthly', 1, 0, 29);
+  assert.deepEqual(publishedPeriodRows([...four, month], publishedOrigin), [...four, month]);
+  assert.deepEqual(publishedPeriodRows([...four.slice(1), month], publishedOrigin), [month]);
+  assert.deepEqual(publishedPeriodRows([...four, period('monthly', 1, 1, 30)], publishedOrigin), four);
+  assert.deepEqual(publishedPeriodRows([{ ...four[0], covered_days: 6 }, ...four.slice(1), { ...month, covered_days: 29 }], publishedOrigin), []);
 });

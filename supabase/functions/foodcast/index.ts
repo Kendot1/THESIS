@@ -2,16 +2,17 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.42.0"
 import {
   mapDashboardSummary,
+  noDashboardPublication,
   normalizeSeriesUnit,
   productSeriesKey,
 } from "./dashboard.ts"
+import type { DashboardPublication } from "./dashboard.ts"
 import {
   buildForecastSequenceData,
-  addUtcDays,
+  manilaIssueDay,
   meanFirstWeek,
-  resolveForecastOrigin,
-  selectFuturePredictions,
-  selectSavedPeriodPredictions,
+  publishedModelVintage,
+  publishedPeriodRows,
 } from "./forecast.ts"
 import type { SavedPeriodPrediction } from "./forecast.ts"
 import { createSupabaseClient, publicError, statusForError, checkRateLimit, MemoryCache } from "./upstream.ts"
@@ -21,9 +22,6 @@ const corsHeaders = {
   "Access-Control-Allow-Headers":
     "authorization, x-client-info, apikey, content-type",
 }
-// The product's daily forecast view exposes 30 future days. The publisher
-// keeps the full three-calendar-month path for weekly and monthly views.
-const PUBLISHED_DAILY_FORECAST_DAYS = 30
 const PRICE_IMPACT_NEWS_EVENT_TYPES = [
   "supply_shock",
   "demand_spike",
@@ -294,7 +292,19 @@ async function fetchAllPaginated(queryFactory: (start: number, end: number, incl
 const productsCache = new MemoryCache<any[]>(300_000, 600_000); // 5 min fresh, 10 min SWR
 
 async function handleProducts(url?: URL) {
-  const allProducts = await productsCache.getOrFetch(() => loadProducts());
+  const cached = await productsCache.getOrFetch(() => loadProducts());
+  const today = manilaIssueDay(new Date());
+  // The five-minute cache may straddle midnight in Manila. Expire the cached
+  // display without relabeling its origin, querying again, or editing history.
+  const allProducts = cached.map(product => product.forecastAvailability === "current"
+    && product.forecastOriginDate < today ? {
+      ...product,
+      forecastAvailability: "stale",
+      predictedPrice: null,
+      sentiment: "Neutral",
+      dailyForecast: [],
+      forecastData: product.forecastData.filter((point: { actual: number | null }) => point.actual != null),
+    } : product);
 
   if (!url) return allProducts;
 
@@ -380,28 +390,46 @@ async function handleProductHistory(url: URL) {
   return buildForecastSequenceData(historyRows, [], lastActualDate);
 }
 
+// The summary and detail paths share one immutable saved vintage. The fast
+// summary does not load yearly price history unless its existing fallback runs.
+const publicationCache = new MemoryCache<{ forecastRun: any; predsByProductId: Map<string, any[]> }>(300_000, 600_000);
+
+function loadSharedPublication() {
+  return publicationCache.getOrFetch(async () => {
+    const supabase = getSupabase();
+    const runResponse = await supabase.from("forecast_runs").select("id, model_run_id, generated_at, metrics")
+      .order("generated_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle();
+    if (runResponse.error) throw runResponse.error;
+    const forecastRun = runResponse.data;
+    const predRows = forecastRun ? await fetchAllPaginated((start, end) => supabase
+      .from("forecast_values").select("product_id, prediction_date, predicted_price, forecast_horizon, forecast_origin_date, target_period_start, target_period_end, forecast_step, covered_days, period_days, confidence_score, confidence_level")
+      .eq("run_id", forecastRun.id).order("product_id").order("forecast_horizon").order("forecast_step").range(start, end)) : [];
+    const predsByProductId = new Map<string, any[]>();
+    const confidenceEvidenceValidated = forecastRun?.metrics?.evaluation_source === "chronological_validation"
+      && forecastRun?.metrics?.confidence_evaluation_source === "chronological_validation";
+    for (const pred of predRows) {
+      const safePrediction = confidenceEvidenceValidated ? pred : {
+        ...pred, confidence_score: null, confidence_level: "Insufficient data",
+      };
+      if (!predsByProductId.has(pred.product_id)) predsByProductId.set(pred.product_id, []);
+      predsByProductId.get(pred.product_id)!.push(safePrediction);
+    }
+    return { forecastRun, predsByProductId };
+  });
+}
+
 async function loadProducts() {
   const supabase = getSupabase()
 
-  const oneYearAgo = new Date();
+  const now = new Date();
+  const oneYearAgo = new Date(now);
   oneYearAgo.setDate(oneYearAgo.getDate() - 365);
   const sinceDate = oneYearAgo.toISOString().split("T")[0];
 
-  const [productRows, priceRows, { forecastRun, predRows }] = await Promise.all([
+  const [productRows, priceRows, { forecastRun, predsByProductId }] = await Promise.all([
     fetchAllPaginated((s, e) => supabase.from("products").select("id, name, variant, origin, category, unit, image_url, description", { count: "exact" }).order("id").range(s, e)),
     fetchAllPaginated((s, e) => supabase.from("food_prices").select("product_name, product_category, product_variant, origin, price_index, report_date, unit", { count: "exact" }).gte("report_date", sinceDate).order("report_date", { ascending: true }).order("id", { ascending: true }).range(s, e)),
-    (async () => {
-      const runResponse = await supabase.from("forecast_runs").select("id, model_run_id, generated_at, metrics")
-        .order("generated_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle();
-      if (runResponse.error) throw runResponse.error;
-      const forecastRun = runResponse.data;
-      // Only the run lookup is a dependency: overlap forecast pagination with
-      // price history, retaining one immutable vintage during publication.
-      const predRows = forecastRun ? await fetchAllPaginated((s, e) => supabase
-        .from("forecast_values").select("product_id, prediction_date, predicted_price, forecast_horizon, forecast_origin_date, target_period_start, target_period_end, forecast_step, covered_days, period_days, confidence_score, confidence_level")
-        .eq("run_id", forecastRun.id).order("product_id").order("forecast_horizon").order("forecast_step").range(s, e)) : [];
-      return { forecastRun, predRows };
-    })(),
+    loadSharedPublication(),
   ]);
 
   if (priceRows.length === 0) return [];
@@ -409,19 +437,6 @@ async function loadProducts() {
   const productMetaByKey = new Map<string, any>();
   for (const p of productRows) {
     productMetaByKey.set(productSeriesKey(p), p);
-  }
-
-  const predsByProductId = new Map<string, any[]>();
-  const confidenceEvidenceValidated = forecastRun?.metrics?.evaluation_source === "chronological_validation"
-    && forecastRun?.metrics?.confidence_evaluation_source === "chronological_validation";
-  for (const pred of predRows) {
-    const safePrediction = confidenceEvidenceValidated ? pred : {
-      ...pred,
-      confidence_score: null,
-      confidence_level: "Insufficient data",
-    };
-    if (!predsByProductId.has(safePrediction.product_id)) predsByProductId.set(safePrediction.product_id, []);
-    predsByProductId.get(safePrediction.product_id)!.push(safePrediction);
   }
 
   const pricesByKey = new Map<string, any[]>();
@@ -460,28 +475,19 @@ async function loadProducts() {
 
     const lastActualDate = String(rows[rows.length - 1].report_date).split("T")[0];
     const savedProduct = forecastRun?.metrics?.forecast_products?.[metaRow?.id];
-    const dailyRows = allForecastRows.filter(row => !row.forecast_horizon || row.forecast_horizon === "daily");
-    const firstSavedDate = dailyRows[0]?.prediction_date?.split("T")[0];
-    const forecastOriginDate = resolveForecastOrigin(
-      lastActualDate,
-      savedProduct?.origin_date ?? (firstSavedDate ? addUtcDays(firstSavedDate, -1) : null),
-    );
-    const forecastDays = forecastOriginDate === lastActualDate
-      ? selectFuturePredictions(dailyRows, lastActualDate, PUBLISHED_DAILY_FORECAST_DAYS)
-      : selectFuturePredictions(dailyRows, forecastOriginDate, PUBLISHED_DAILY_FORECAST_DAYS);
-    const forecastSource = savedProduct?.source === "model" && forecastDays.length > 0
-      ? "model" : "trend_fallback";
-    const predictedPrice = meanFirstWeek(forecastDays, currentPrice);
-
-    const changePct = currentPrice === 0 ? 0 : ((predictedPrice - currentPrice) / currentPrice) * 100;
-    const sentiment = forecastSource !== "model"
+    const vintage = publishedModelVintage(savedProduct, forecastRun, allForecastRows, lastActualDate, now);
+    const { origin: forecastOriginDate, availability: forecastAvailability, daily: savedDaily } = vintage;
+    const forecastSource = forecastAvailability === "unavailable" ? "trend_fallback" : "model";
+    const forecastDays = forecastAvailability === "current" ? savedDaily : [];
+    const predictedPrice = forecastDays.length ? meanFirstWeek(forecastDays, currentPrice) : null;
+    const changePct = predictedPrice == null || currentPrice === 0 ? 0 : ((predictedPrice - currentPrice) / currentPrice) * 100;
+    const sentiment = forecastAvailability !== "current"
       ? "Neutral"
       : changePct > 1 ? "Bullish" : changePct < -1 ? "Bearish" : "Neutral";
     const sparklineData = rows.slice(-7).map((r: any) => ({ value: r.price_index }));
 
-    const periodPredictions: SavedPeriodPrediction[] = selectSavedPeriodPredictions(
-      allForecastRows, forecastOriginDate, forecastDays.length > 0,
-    )
+    const periodPredictions: SavedPeriodPrediction[] = (forecastDays.length
+      ? publishedPeriodRows(allForecastRows, forecastOriginDate) : [])
       .map(row => ({
         date: String(row.prediction_date).split("T")[0],
         predicted_price: Number(row.predicted_price),
@@ -495,7 +501,7 @@ async function loadProducts() {
         confidence_level: row.confidence_level,
       }));
     const forecastData = buildForecastSequenceData(rows, forecastDays,
-      forecastOriginDate, periodPredictions);
+      forecastAvailability === "current" ? forecastOriginDate : lastActualDate, periodPredictions);
     const volume = `${(rows.length * 150).toLocaleString()} ${unit}`;
 
     const dailyForecast: any[] = [];
@@ -528,8 +534,9 @@ async function loadProducts() {
       forecastData,
       dailyForecast,
       forecastSource,
-      forecastOriginDate,
-      forecastModelRunId: forecastRun?.model_run_id ?? null,
+      forecastOriginDate: forecastOriginDate || undefined,
+      forecastAvailability,
+      forecastModelRunId: forecastSource === "model" ? forecastRun?.model_run_id : undefined,
       lastActualDate,
     });
   }
@@ -540,31 +547,57 @@ async function loadProducts() {
 const dashboardProductsCache = new MemoryCache<any[]>(300_000, 600_000);
 
 async function handleDashboardProducts() {
-  return dashboardProductsCache.getOrFetch(async () => {
+  const cached = await dashboardProductsCache.getOrFetch(async () => {
     const lookback = new Date();
     lookback.setDate(lookback.getDate() - 60);
-    const { data, error } = await getSupabase().rpc("dashboard_product_summary", {
-      p_since_date: lookback.toISOString().split("T")[0],
-    });
+    const [summary, publication] = await Promise.all([
+      getSupabase().rpc("dashboard_product_summary", {
+        p_since_date: lookback.toISOString().split("T")[0],
+      }),
+      loadSharedPublication().catch(() => null),
+    ]);
+    const { data, error } = summary;
 
-    // Keep the endpoint usable while the additive migration is being rolled out
-    // (or if the RPC is temporarily unavailable). The legacy response is more
-    // expensive, but preserves the dashboard contract instead of returning 500.
+    // Keep the original heavier observed-price fallback only for an unavailable
+    // RPC. A missing model publication is a successful observed-only response.
     if (error || !data || !Array.isArray(data.rows) || data.requires_legacy) {
-      // Existing queries do not define ordering for ties. Preserve that path
-      // instead of silently picking a different metadata row/price/order.
       const legacyProducts = (await handleProducts()) as any[];
-      return legacyProducts.map(({ id, name, category, image, variant, origin, currentPrice, unit, dailyForecast, forecastSource, lastActualDate }: any) =>
-        ({ id, name, category, image, variant, origin, currentPrice, unit,
-           predictedPrice: dailyForecast[0]?.predicted_price ?? currentPrice,
-           forecastDate: dailyForecast[0]?.date ?? null,
-           forecastSource, lastActualDate }));
+      return legacyProducts.map(({ id, name, category, image, variant, origin, currentPrice, unit, dailyForecast,
+        forecastAvailability, forecastSource, forecastOriginDate, forecastModelRunId, lastActualDate }: any) => {
+        const first = forecastAvailability === "current" ? dailyForecast[0] : null;
+        return { id, name, category, image, variant, origin, currentPrice, unit, lastActualDate,
+          forecastAvailability, forecastSource, forecastOriginDate, forecastModelRunId,
+          predictedPrice: first?.predicted_price ?? null, forecastDate: first?.date ?? null };
+      });
     }
+
+    const now = new Date();
+    const run = publication?.forecastRun;
     return mapDashboardSummary(data.rows, {
       slugify,
       defaultImage: DEFAULT_PRODUCT_IMAGE,
+      publicationFor(id, lastActualDate): DashboardPublication {
+        if (!run) return noDashboardPublication;
+        const vintage = publishedModelVintage(run.metrics?.forecast_products?.[id], run,
+          publication?.predsByProductId.get(id) ?? [], lastActualDate, now);
+        if (vintage.availability === "unavailable") return noDashboardPublication;
+        const first = vintage.availability === "current" ? vintage.daily[0] : null;
+        return {
+          forecastAvailability: vintage.availability,
+          forecastSource: "model",
+          forecastOriginDate: vintage.origin,
+          forecastModelRunId: run.model_run_id,
+          predictedPrice: first?.predicted_price ?? null,
+          forecastDate: first?.date ?? null,
+        };
+      },
     });
   });
+
+  const today = manilaIssueDay(new Date());
+  return cached.map(row => row.forecastAvailability === "current" && row.forecastOriginDate < today
+    ? { ...row, forecastAvailability: "stale", forecastDate: null, predictedPrice: null }
+    : row);
 }
 
 const forecastStatusCache = new MemoryCache<any>(300_000, 600_000);
@@ -774,9 +807,10 @@ serve(async (req) => {
         )
     }
 
-    const cacheControlHeaders = req.method === "GET"
+    const hasDatedPrices = path === "products" || path === "dashboard-products";
+    const cacheControlHeaders = req.method === "GET" && !hasDatedPrices
       ? { "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=600" }
-      : { "Cache-Control": "no-store" };
+      : { "Cache-Control": "no-store, max-age=0" };
 
     return new Response(JSON.stringify(result), {
       headers: {

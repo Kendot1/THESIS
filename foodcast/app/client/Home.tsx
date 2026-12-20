@@ -16,8 +16,8 @@ import WaveDivider from "../components/WaveDivider";
 import DailyMoverCard from "../components/DailyMoverCard";
 import NewsCard from "../components/NewsCard";
 import ScrollReveal from "../components/ScrollReveal";
-import { DEFAULT_PRODUCT_IMAGE, DashboardProduct, NewsArticle, formatRelativeAge } from "../lib/data";
-import { useClock, useDashboardProducts, useForecastStatus, useNews } from "../lib/hooks";
+import { DEFAULT_PRODUCT_IMAGE, DashboardProduct, type DashboardModelProduct, NewsArticle, formatRelativeAge, hasDashboardModelPrediction } from "../lib/data";
+import { useClock, useDashboardProducts, useForecastStatus, useNews, usePublicationClock } from "../lib/hooks";
 import { useLanguage } from "../lib/i18n/LanguageContext";
 import { encryptId } from "../../lib/idCipher";
 import { matchesBilingualQuery } from "../lib/bilingual-search";
@@ -34,6 +34,7 @@ export default function Home({ initialProducts, initialNews, historical_forecast
   const { data: forecastStatus } = useForecastStatus();
   const predictionSuccess = historical_forecast_accuracy_pct;
   const now = useClock();
+  const publicationClock = usePublicationClock();
   const router = useRouter();
   const { t, language, isTransitioning } = useLanguage();
 
@@ -52,14 +53,14 @@ export default function Home({ initialProducts, initialNews, historical_forecast
 
   /* ─── Derived Data (Memoized) ─────────────────────── */
   const dailyMovers = useMemo(() => {
-    return [...products]
+    return products.filter((p): p is DashboardModelProduct => hasDashboardModelPrediction(p, publicationClock))
       .sort((a, b) => {
         const changeA = a.currentPrice === 0 ? 0 : Math.abs((a.predictedPrice - a.currentPrice) / a.currentPrice);
         const changeB = b.currentPrice === 0 ? 0 : Math.abs((b.predictedPrice - b.currentPrice) / b.currentPrice);
         return changeB - changeA;
       })
       .slice(0, 15);
-  }, [products]);
+  }, [products, publicationClock]);
 
   /* ─── News slider state ─────────────────────────── */
   const newsRef = useRef<HTMLDivElement>(null);
@@ -67,7 +68,6 @@ export default function Home({ initialProducts, initialNews, historical_forecast
   const newsAutoSlideTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   /* ─── Hero chart state ───────────────────────────── */
-  const [hoveredChartPt, setHoveredChartPt] = useState<number | null>(null);
   const [selectedProductIdx, setSelectedProductIdx] = useState(0);
 
   /* ─── Scroll helpers ────────────────────────────── */
@@ -316,8 +316,9 @@ export default function Home({ initialProducts, initialNews, historical_forecast
                           <span className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider">{t("suggestions")}</span>
                         </div>
                         {searchSuggestions.map((p, i) => {
-                          const change = p.currentPrice === 0 ? 0 : ((p.predictedPrice - p.currentPrice) / p.currentPrice) * 100;
-                          const isUp = change >= 0;
+                          const change = hasDashboardModelPrediction(p, publicationClock)
+                            ? ((p.predictedPrice - p.currentPrice) / p.currentPrice) * 100 : null;
+                          const isUp = change != null && change >= 0;
                           return (
                             <Link
                               prefetch={false}
@@ -359,9 +360,9 @@ export default function Home({ initialProducts, initialNews, historical_forecast
                               </div>
                               <div className="text-right shrink-0">
                                 <div className="text-xs font-bold text-gray-900 tabular-nums">₱{p.currentPrice.toFixed(2)}</div>
-                                <div className={`text-[10px] font-bold tabular-nums ${isUp ? "text-price-up" : "text-price-down"}`}>
+                                {change != null && <div title={t("forecastVsRecorded")} className={`text-[10px] font-bold tabular-nums ${isUp ? "text-price-up" : "text-price-down"}`}>
                                   {isUp ? "▲" : "▼"} {Math.abs(change).toFixed(1)}%
-                                </div>
+                                </div>}
                               </div>
                             </Link>
                           );
@@ -471,96 +472,21 @@ export default function Home({ initialProducts, initialNews, historical_forecast
                     })()}
                   </div>
 
-                  {/* Chart for selected product */}
+                  {/* An observed value and a saved target are not an interpolated price history. */}
                   {(() => {
-                    const sp = dailyMovers[selectedProductIdx];
-                    if (!sp) return null;
-                    // Build a 7-point sparkline interpolating currentPrice -> predictedPrice
-                    const STEPS = 7;
-                    const pts7 = Array.from({ length: STEPS }, (_, i) => {
-                      const t = i / (STEPS - 1);
-                      // Add slight natural noise so the line isn't perfectly straight
-                      const noise = i > 0 && i < STEPS - 1 ? (Math.sin(i * 1.9) * 0.012 * sp.currentPrice) : 0;
-                      return sp.currentPrice + (sp.predictedPrice - sp.currentPrice) * t + noise;
-                    });
-                    const splitIdx = 4; // first 5 = actual, last 3 = predicted (overlap at splitIdx)
-                    const minP = Math.min(...pts7) * 0.97;
-                    const maxP = Math.max(...pts7) * 1.03;
-                    const W = 300, H = 72, pad = 10;
-                    const toX = (i: number) => pad + (i / (STEPS - 1)) * (W - pad * 2);
-                    const toY = (v: number) => H - pad - ((v - minP) / (maxP - minP || 1)) * (H - pad * 2);
-                    const coordPts = pts7.map((v, i) => ({ x: toX(i), y: toY(v), v }));
-                    const actualPath = coordPts.slice(0, splitIdx + 1).map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
-                    const predPath = coordPts.slice(splitIdx).map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ');
-                    const areaPath = `${actualPath} L${coordPts[splitIdx].x},${H} L${coordPts[0].x},${H} Z`;
-                    return (
-                      <div className="px-5 pb-2">
-                        <div
-                          className="relative rounded-xl bg-white/5 border border-white/8 overflow-visible"
-                          style={{ height: 96 }}
-                          onMouseLeave={() => setHoveredChartPt(null)}
-                        >
-                          <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-full" preserveAspectRatio="none" style={{ cursor: "crosshair" }}>
-                            <defs>
-                              <linearGradient id="heroChartGradSel" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="0%" stopColor="#7ED957" stopOpacity="0.22" />
-                                <stop offset="100%" stopColor="#7ED957" stopOpacity="0" />
-                              </linearGradient>
-                            </defs>
-                            <path d={areaPath} fill="url(#heroChartGradSel)" />
-                            <path d={predPath} fill="none" stroke="#FFB74D" strokeWidth="1.8" strokeDasharray="5 3" strokeLinecap="round" opacity="0.7" />
-                            <path d={actualPath} fill="none" stroke="#7ED957" strokeWidth="2.2" strokeLinecap="round" />
-                            {/* Forecast divider */}
-                            <line x1={toX(splitIdx).toFixed(1)} y1="4" x2={toX(splitIdx).toFixed(1)} y2={H - 2} stroke="white" strokeWidth="0.6" strokeDasharray="3 3" opacity="0.2" />
-                            <text x={(toX(splitIdx) + 4).toFixed(1)} y="12" fill="white" fillOpacity="0.35" fontSize="6.5" fontFamily="Inter, sans-serif">Forecast →</text>
-                            {/* Dots for all 7 points */}
-                            {coordPts.map((pt, i) => (
-                              <g key={i}>
-                                <circle cx={pt.x} cy={pt.y} r={12} fill="transparent" onMouseEnter={() => setHoveredChartPt(i)} />
-                                <circle
-                                  cx={pt.x} cy={pt.y}
-                                  r={hoveredChartPt === i ? 4 : 2.5}
-                                  fill={i <= splitIdx ? "#7ED957" : "#FFB74D"}
-                                  opacity={hoveredChartPt === i ? 1 : 0.75}
-                                  style={{ transition: "r 0.12s ease" }}
-                                />
-                                {hoveredChartPt === i && <circle cx={pt.x} cy={pt.y} r={8} fill={i <= splitIdx ? "#7ED957" : "#FFB74D"} opacity="0.18" />}
-                              </g>
-                            ))}
-                          </svg>
-                          {/* Hover tooltip */}
-                          {hoveredChartPt !== null && coordPts[hoveredChartPt] && (() => {
-                            const hpt = coordPts[hoveredChartPt];
-                            const pctW = (hpt.x / W) * 100;
-                            const isActual = hoveredChartPt <= splitIdx;
-                            return (
-                              <div
-                                className="absolute pointer-events-none z-20"
-                                style={{ bottom: "calc(100% + 4px)", left: `clamp(4px, ${pctW}%, calc(100% - 115px))`, transform: "translateX(-30%)" }}
-                              >
-                                <div className="bg-primary-900/95 backdrop-blur-md border border-white/15 rounded-xl px-3 py-2 shadow-lg min-w-[105px]">
-                                  <div className="text-[9px] text-white/40 mb-0.5">{isActual ? t("actual") : t("predicted")} · Day {hoveredChartPt + 1}</div>
-                                  <div className="text-[12px] font-bold text-accent tabular-nums">₱{hpt.v.toFixed(0)}</div>
-                                </div>
-                              </div>
-                            );
-                          })()}
-                          {/* Y-axis labels */}
-                          <div className="absolute top-1 left-1.5 text-[8px] text-white/30 tabular-nums">₱{Math.round(maxP)}</div>
-                          <div className="absolute bottom-1 left-1.5 text-[8px] text-white/30 tabular-nums">₱{Math.round(minP)}</div>
-                        </div>
-                        <div className="flex items-center gap-4 mt-1.5">
-                          <div className="flex items-center gap-1.5">
-                            <div className="w-3 h-[2px] bg-accent rounded" />
-                            <span className="text-[9px] text-white/35">{t("actual")}</span>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <div className="w-3 h-[2px] rounded" style={{ backgroundImage: "repeating-linear-gradient(90deg, #FFB74D 0, #FFB74D 3px, transparent 3px, transparent 6px)" }} />
-                            <span className="text-[9px] text-white/35">{t("predicted")}</span>
-                          </div>
-                        </div>
-                      </div>
-                    );
+                    const selected = dailyMovers[selectedProductIdx] ?? dailyMovers[0];
+                    const recorded = selected ?? products[0];
+                    return <div className="px-5 pb-4 text-xs text-white/70" aria-live="polite">
+                      {recorded && <div className="mb-2">
+                        {t("latestFoodcastRecord")}: <time dateTime={recorded.lastActualDate}>{recorded.lastActualDate}</time>
+                        <span className="ml-2 font-bold">₱{recorded.currentPrice.toFixed(2)} / {recorded.unit}</span>
+                      </div>}
+                      {selected ? <div>
+                        {t("forecast")}: <time dateTime={selected.forecastDate}>{selected.forecastDate}</time>
+                        <span className="ml-2 font-bold text-accent">₱{selected.predictedPrice.toFixed(2)}</span>
+                        <p className="mt-1 text-white/50">{t("savedIssueOrigin")}: <time dateTime={selected.forecastOriginDate}>{selected.forecastOriginDate}</time></p>
+                      </div> : <p>{t(publicationClock ? "currentForecastUnavailable" : "checkingCurrentForecast")}</p>}
+                    </div>;
                   })()}
 
                   {/* Product Rows — top daily movers, click to select */}
@@ -572,7 +498,7 @@ export default function Home({ initialProducts, initialNews, historical_forecast
                       return (
                         <button
                           key={`${p.id}-${p.variant || 'std'}-${idx}`}
-                          onClick={() => { setSelectedProductIdx(idx); setHoveredChartPt(null); }}
+                          onClick={() => { setSelectedProductIdx(idx); }}
                           className={`w-full flex items-center gap-3 p-2.5 rounded-xl border transition-all duration-200 text-left cursor-pointer ${isSelected
                             ? "bg-white/10 border-accent/40 shadow-[0_0_0_1px_rgba(126,217,87,0.25)]"
                             : "bg-white/4 border-white/5 hover:bg-white/8 hover:border-white/10"
@@ -711,6 +637,9 @@ export default function Home({ initialProducts, initialNews, historical_forecast
                           <div className="h-9 bg-gray-100 rounded-full mt-4 skeleton-shimmer" />
                         </div>
                       ))
+                    )}
+                    {!productsLoading && dailyMovers.length === 0 && (
+                      <p className="text-sm text-gray-600">{t(publicationClock ? "currentForecastUnavailable" : "checkingCurrentForecast")}</p>
                     )}
                     {dailyMovers.map((p, i) => (
                       <div

@@ -1,13 +1,13 @@
 import { fetchDashboardProducts } from "../../../lib/data";
 
 export const dynamic = "force-dynamic";
-export const revalidate = 120;
+export const revalidate = 0;
 
 export async function GET() {
   try {
     const products = await fetchDashboardProducts();
     return Response.json(products, {
-      headers: { "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300" },
+      headers: { "Cache-Control": "no-store, max-age=0" },
     });
   } catch {
     return Response.json({ error: "Dashboard data is temporarily unavailable" }, {

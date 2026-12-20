@@ -13,10 +13,12 @@ import ScrollReveal from "../components/ScrollReveal";
 import { Product, fetchCategories, fetchProductPriceHistory, DEFAULT_PRODUCT_IMAGE, forecastHorizonPoints, type ForecastHorizon, type ForecastDataPoint } from "../lib/data";
 import { useLanguage } from "../lib/i18n/LanguageContext";
 import { encryptId } from "../../lib/idCipher";
-import { useProducts, useTrendingInteractions, useNews } from "../lib/hooks";
+import { usePublicationClock, useProducts, useTrendingInteractions, useNews } from "../lib/hooks";
 import { getInheritedTags } from "../lib/tags";
 import { researchChartPoints } from "../lib/local-model";
 import { marketAnalysisForecasts } from "../lib/market-analysis";
+import { featuredForecastProducts, forecastChange, forecastChartData, forecastDisplay } from "../lib/forecast-display";
+import ForecastTiming from "../components/ForecastTiming";
 import type { StagingForecast } from "../research-model-test/staging";
 import PredictSkeleton from "../components/PredictSkeleton";
 import { matchesBilingualQuery } from "../lib/bilingual-search";
@@ -44,6 +46,7 @@ function PredictContent({ initialProducts }: PredictProps) {
   const { data: products = [], isLoading, error: productsError, mutate: refreshProducts } = useProducts(initialProducts);
   const { data: newsList = [] } = useNews(10);
   const { data: trendingInteractions } = useTrendingInteractions();
+  const now = usePublicationClock();
   const [categories, setCategories] = useState<string[]>(["All"]);
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [isSearchFocused, setIsSearchFocused] = useState(false);
@@ -125,29 +128,10 @@ function PredictContent({ initialProducts }: PredictProps) {
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const featuredItems = useMemo(() => {
-    const uniqueMap = new Map();
-    for (const p of products) {
-      if (!uniqueMap.has(p.name)) {
-        uniqueMap.set(p.name, p);
-      } else if (p.sentiment === "Bullish" && uniqueMap.get(p.name).sentiment !== "Bullish") {
-        uniqueMap.set(p.name, p);
-      }
-    }
-    const uniqueProducts = Array.from(uniqueMap.values());
-
-    return uniqueProducts
-      .sort((a, b) => {
-        const isBullishA = a.sentiment === "Bullish" ? 1 : 0;
-        const isBullishB = b.sentiment === "Bullish" ? 1 : 0;
-        if (isBullishA !== isBullishB) return isBullishB - isBullishA;
-
-        const changeA = a.currentPrice ? ((a.predictedPrice - a.currentPrice) / a.currentPrice) * 100 : 0;
-        const changeB = b.currentPrice ? ((b.currentPrice === 0 ? 0 : (b.predictedPrice - b.currentPrice) / b.currentPrice)) * 100 : 0;
-        return changeB - changeA;
-      })
-      .slice(0, 6);
-  }, [products]);
+  const dailyOutlooks = useMemo(() => {
+    return new Map(products.map(p => [p.id, forecastDisplay(p, "daily", now)] as const));
+  }, [products, now]);
+  const featuredItems = useMemo(() => featuredForecastProducts(products, dailyOutlooks), [products, dailyOutlooks]);
 
   useEffect(() => {
     if (isHoveringFeatured || isInspectingBacktest || featuredItems.length <= 1) return;
@@ -253,8 +237,11 @@ function PredictContent({ initialProducts }: PredictProps) {
     return () => { cancelled = true; };
   }, [useCurrentAverage, featuredProductId]);
   const selectedResearch = featuredResearch?.productId === featuredProductId ? featuredResearch : null;
+  const featuredView = useMemo(() => featuredProduct
+    ? forecastDisplay(featuredProduct, featuredHorizon, now, featuredFullData) : null,
+  [featuredProduct, featuredHorizon, now, featuredFullData]);
   const featuredChartOrigin = useCurrentAverage ? selectedResearch?.origin
-    : featuredProduct?.forecastSource === "model" ? featuredProduct.forecastOriginDate : undefined;
+    : featuredView?.status === "current" ? featuredView.issuedOrigin ?? undefined : undefined;
   const featuredChartData = useCurrentAverage
     ? [
       ...featuredFullData
@@ -262,40 +249,27 @@ function PredictContent({ initialProducts }: PredictProps) {
         .map(point => ({ ...point, predicted: null })),
       ...researchChartPoints(selectedResearch?.predictions ?? []),
     ]
-    : featuredFullData;
-  const featuredForecast = useCurrentAverage || featuredProduct?.forecastSource === "model"
+    : featuredView ? forecastChartData(featuredFullData, featuredView) : [];
+  const featuredForecast = useCurrentAverage
     ? marketAnalysisForecasts({
       forecastData: featuredChartData,
       forecastOriginDate: featuredChartOrigin,
       forecastSource: "model",
     }, featuredHorizon)[0]
-    : undefined;
-  const featuredObservedAnchor = featuredChartData
+    : featuredView?.points[0];
+  const featuredObservedAnchor = useCurrentAverage ? featuredChartData
     .filter(point => (point.horizon ?? 'daily') === 'daily' && point.actual != null
       && Number.isFinite(point.actual) && (!featuredChartOrigin || point.date <= featuredChartOrigin))
-    .sort((a, b) => a.date.localeCompare(b.date)).at(-1)?.actual;
-  const featuredComparisonPrice = useCurrentAverage ? featuredObservedAnchor : featuredProduct?.currentPrice;
-  const featuredChange = featuredForecast?.predicted != null && featuredComparisonPrice
-    ? (featuredForecast.predicted - featuredComparisonPrice) / featuredComparisonPrice * 100 : null;
-
-
-
-  const majorChanges = useMemo(() => {
-    return products
-      .map(p => ({
-        ...p,
-        change: ((p.predictedPrice - p.currentPrice) / p.currentPrice) * 100
-      }))
-      .sort((a, b) => Math.abs(b.change) - Math.abs(a.change))
-      .slice(0, 3);
-  }, [products]);
+    .sort((a, b) => a.date.localeCompare(b.date)).at(-1)?.actual : null;
+  const featuredChange = useCurrentAverage
+    ? featuredForecast?.predicted != null && featuredObservedAnchor
+      ? (featuredForecast.predicted - featuredObservedAnchor) / featuredObservedAnchor * 100 : null
+    : featuredView ? forecastChange(featuredView) : null;
 
   const trendingProductsSide = useMemo(() => {
     const uniqueMap = new Map();
     for (const p of products) {
       if (!uniqueMap.has(p.name)) {
-        uniqueMap.set(p.name, p);
-      } else if (p.sentiment === "Bullish" && uniqueMap.get(p.name).sentiment !== "Bullish") {
         uniqueMap.set(p.name, p);
       }
     }
@@ -308,17 +282,12 @@ function PredictContent({ initialProducts }: PredictProps) {
         const viewsB = trendingInteractions?.[b.id] || 0;
         if (viewsA !== viewsB) return viewsB - viewsA;
 
-        // Fallback sort: sentiment and price changes
-        const isBullishA = a.sentiment === "Bullish" ? 1 : 0;
-        const isBullishB = b.sentiment === "Bullish" ? 1 : 0;
-        if (isBullishA !== isBullishB) return isBullishB - isBullishA;
-
-        const changeA = a.currentPrice ? ((a.predictedPrice - a.currentPrice) / a.currentPrice) * 100 : 0;
-        const changeB = b.currentPrice ? ((b.currentPrice === 0 ? 0 : (b.predictedPrice - b.currentPrice) / b.currentPrice)) * 100 : 0;
-        return changeB - changeA;
+        const viewA = dailyOutlooks.get(a.id);
+        const viewB = dailyOutlooks.get(b.id);
+        return (viewB ? forecastChange(viewB) ?? 0 : 0) - (viewA ? forecastChange(viewA) ?? 0 : 0);
       })
       .slice(0, 5);
-  }, [products, trendingInteractions]);
+  }, [products, trendingInteractions, dailyOutlooks]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = { All: products.length };
@@ -362,11 +331,11 @@ function PredictContent({ initialProducts }: PredictProps) {
         currentPrice: p.currentPrice,
         predictedPrice: useCurrentAverage
           ? forecastHorizonPoints(researchChartPoints(activeCatalogResearch[p.id]?.predictions ?? []), activeCatalogResearch[p.id]?.origin, featuredHorizon)[0]?.predicted ?? null
-          : p.predictedPrice
+          : dailyOutlooks.get(p.id)?.points[0]?.predicted ?? null
       });
     });
     return Array.from(groupedMap.values());
-  }, [filtered, useCurrentAverage, catalogResearch, featuredHorizon]);
+  }, [filtered, useCurrentAverage, catalogResearch, featuredHorizon, dailyOutlooks]);
 
   useEffect(() => {
     setVisibleProductCount(INITIAL_VISIBLE_PRODUCTS);
@@ -508,8 +477,9 @@ function PredictContent({ initialProducts }: PredictProps) {
                     <span className="text-[10px] font-semibold text-gray-400 uppercase tracking-wider">{t("suggestions")}</span>
                   </div>
                   {searchSuggestions.map((p) => {
-                    const change = p.currentPrice === 0 ? 0 : ((p.predictedPrice - p.currentPrice) / p.currentPrice) * 100;
-                    const isUp = change >= 0;
+                    const outlook = dailyOutlooks.get(p.id);
+                    const change = outlook ? forecastChange(outlook) : null;
+                    const isUp = change != null && change >= 0;
                     return (
                       <Link prefetch={false} key={p.id} href={`/Product/${encryptId(p.id)}`} className="flex items-center gap-3 px-4 py-3 hover:bg-primary-50/60 transition-colors duration-200 border-b border-gray-50 last:border-0">
                         <div className="relative w-12 h-12 rounded-xl bg-gray-50 border border-gray-100 flex items-center justify-center text-xl shrink-0 overflow-hidden">
@@ -545,9 +515,9 @@ function PredictContent({ initialProducts }: PredictProps) {
                         </div>
                         <div className="text-right shrink-0">
                           <div className="text-xs font-bold text-gray-900 tabular-nums">₱{p.currentPrice.toFixed(2)}</div>
-                          <div className={`text-[10px] font-bold tabular-nums ${isUp ? "text-price-up" : "text-price-down"}`}>
+                          {change != null && <div title={t("forecastVsRecorded")} className={`text-[10px] font-bold tabular-nums ${isUp ? "text-price-up" : "text-price-down"}`}>
                             {isUp ? "▲" : "▼"} {Math.abs(change).toFixed(1)}%
-                          </div>
+                          </div>}
                         </div>
                       </Link>
                     );
@@ -613,16 +583,18 @@ function PredictContent({ initialProducts }: PredictProps) {
                     </div>
                   </div>
 
-                  <div className="flex flex-row sm:flex-col items-center sm:items-end justify-between sm:justify-start gap-2 sm:gap-2">
-                    {featuredChange != null && <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] sm:text-xs font-bold ${featuredChange >= 0 ? 'text-price-up bg-price-up/10' : 'text-price-down bg-price-down/10'}`}>
+                  {!isInspectingBacktest && <div className="flex flex-row sm:flex-col items-center sm:items-end justify-between sm:justify-start gap-2 sm:gap-2">
+                    {featuredChange != null && <div title={t("forecastVsRecorded")} className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] sm:text-xs font-bold ${featuredChange >= 0 ? 'text-price-up bg-price-up/10' : 'text-price-down bg-price-down/10'}`}>
                       {featuredChange >= 0 ? '▲' : '▼'} {Math.abs(featuredChange).toFixed(1)}%
                     </div>}
                     <span className="text-3xl sm:text-4xl font-black text-primary-900 leading-none">
                       {featuredForecast?.predicted != null ? `₱${featuredForecast.predicted.toFixed(2)}` : "N/A"}
                     </span>
-                  </div>
+                  </div>}
                 </div>
 
+                {featuredView && <ForecastTiming view={featuredView} t={t} unit={featuredProduct.unit}
+                  mode={isInspectingBacktest ? "archive" : useCurrentAverage ? "research" : "published"} />}
                 {/* Retaining Previous Chart Design (with grid and legend) */}
                 <div className="mt-2">
                   <div className="flex items-center p-1 mb-3 bg-gray-50 rounded-xl border border-gray-100 w-fit">
@@ -662,12 +634,6 @@ function PredictContent({ initialProducts }: PredictProps) {
                         aria-label={`Go to featured item ${i + 1}`}
                       />
                     ))}
-                  </div>
-
-                  {/* Center: Live Market Data */}
-                  <div className="flex items-center justify-center gap-2 text-xs text-gray-400 font-medium">
-                    <span className="w-2 h-2 rounded-full bg-positive animate-pulse" />
-                    {t("liveMarketData")}
                   </div>
 
                   {/* Right: Navigation */}

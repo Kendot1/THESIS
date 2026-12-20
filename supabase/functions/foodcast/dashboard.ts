@@ -38,33 +38,39 @@ export function productSeriesKey(row: any): string {
           row.origin ?? "", normalizeSeriesUnit(row)].join("|");
 }
 
-// Reuse the legacy JS helpers and arithmetic: SQL numeric rounding/AVG changes
-// results for floating-point and nullable prices returned by the original API.
+export interface DashboardPublication {
+  predictedPrice: number | null;
+  forecastDate: string | null;
+  forecastAvailability: "current" | "stale" | "unavailable";
+  forecastSource: "model" | "trend_fallback";
+  forecastOriginDate?: string;
+  forecastModelRunId?: string;
+}
+
+export const noDashboardPublication: DashboardPublication = {
+  predictedPrice: null, forecastDate: null, forecastAvailability: "unavailable", forecastSource: "trend_fallback",
+};
 export function mapDashboardSummary(rows: DashboardSummaryRow[], helpers: {
   slugify: (value: string) => string;
   defaultImage: string;
+  publicationFor?: (id: string, lastActualDate: string) => DashboardPublication;
 }) {
-  const mapped = rows.map(({ first_row: first, last_row: last, meta, prediction_prices }) => {
+  const mapped = rows.map(({ first_row: first, last_row: last, meta }) => {
     const name = first.product_name;
     const variant = first.product_variant || "";
     const origin = first.origin || "";
     const currentPrice = last.price_index;
     const lastActualDate = last.report_date?.split("T")[0];
-    const actualTime = Date.parse(`${lastActualDate}T00:00:00Z`);
-    const hasForecast = prediction_prices.length > 0 && Number.isFinite(actualTime)
-      && Number.isFinite(prediction_prices[0]) && prediction_prices[0] > 0;
-    // The SQL summary already requires a contiguous forecast starting one day
-    // after the last observation. A daily card must use that first day's price.
-    const predictedPrice = hasForecast ? prediction_prices[0] : currentPrice;
-    const forecastDate = hasForecast
-      ? new Date(actualTime + 86_400_000).toISOString().split("T")[0] : null;
+    // The legacy RPC's prediction_prices has no run/origin/coverage proof.
+    // Keep its observed price and expect separate same-series publication evidence.
+    const publication = meta && lastActualDate && helpers.publicationFor
+      ? helpers.publicationFor(meta.id, lastActualDate) : noDashboardPublication;
     return {
       id: meta ? meta.id : helpers.slugify(`${name} ${variant} ${origin}`),
       name, category: meta?.category || first.product_category || "Other",
       image: meta?.image_url || helpers.defaultImage, variant, origin,
-      currentPrice, predictedPrice, unit: normalizeSeriesUnit(last),
-      forecastSource: hasForecast ? "model" : "trend_fallback",
-      lastActualDate, forecastDate,
+      currentPrice, unit: normalizeSeriesUnit(last), lastActualDate,
+      ...publication,
     };
   });
   return mapped.sort((a, b) => a.name.localeCompare(b.name));

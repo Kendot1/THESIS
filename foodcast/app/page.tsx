@@ -1,4 +1,4 @@
-import { fetchDashboardProducts, fetchNews } from "./lib/data";
+import { fetchDashboardProducts, fetchNews, observedDashboardSnapshot } from "./lib/data";
 import Home from "./client/Home";
 import { homepagePerformance } from "./lib/historical-performance.server";
 
@@ -15,5 +15,5 @@ export default async function HomePage() {
     homepagePerformance().catch(() => ({ historical_forecast_accuracy_pct: null })),
   ]);
 
-  return <Home initialProducts={products} initialNews={news} historical_forecast_accuracy_pct={perf.historical_forecast_accuracy_pct} />;
+  return <Home initialProducts={products.map(observedDashboardSnapshot)} initialNews={news} historical_forecast_accuracy_pct={perf.historical_forecast_accuracy_pct} />;
 }

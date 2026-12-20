@@ -17,27 +17,20 @@ export default async function MapPage() {
   
   // Compute aggregate product statistics
   let totalProducts = 0;
-  let totalChange = 0;
 
   products.forEach(p => {
     if (!p.origin) return;
     totalProducts += 1;
-    if (p.currentPrice > 0) {
-      const change = ((p.predictedPrice - p.currentPrice) / p.currentPrice) * 100;
-      totalChange += change;
-    }
   });
 
-  const avgChange = totalProducts > 0 ? totalChange / totalProducts : 0;
   const productsPerMarket = totalProducts > 0 ? Math.round(totalProducts / markets.length) : 0;
 
   // Distribute aggregate stats evenly across all known markets for consistent display
-  const normalizedStats: Record<string, { count: number; avgChange: number }> = {};
+  const normalizedStats: Record<string, { count: number }> = {};
   
   markets.forEach(market => {
     normalizedStats[market.name] = {
       count: productsPerMarket,
-      avgChange: avgChange,
     };
   });
 

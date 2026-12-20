@@ -114,7 +114,7 @@ function MapController({ center, zoom }: { center: [number, number] | null, zoom
 
 interface MarketMapProps {
   markets: MarketLocation[];
-  marketStats: Record<string, { count: number; avgChange: number }>;
+  marketStats: Record<string, { count: number }>;
   userLocation: { lat: number; lng: number } | null;
   selectedMarketId: string | null;
   hoveredMarketId: string | null;
@@ -279,7 +279,7 @@ export default function MarketMap({ markets, marketStats, userLocation, selected
 
         {/* Markets */}
         {markets.map((market, index) => {
-          const stats = marketStats[market.name] || { count: 0, avgChange: 0 };
+          const stats = marketStats[market.name] || { count: 0 };
           const hasData = stats.count > 0;
 
           // Determine states for icon coloring
