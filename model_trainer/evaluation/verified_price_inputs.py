@@ -23,8 +23,31 @@ REVIEW_FIELDS = (
     "pdf_sha256", "pdf_page", "pdf_cell", "mapping_ref", "captured_at", "reviewed_at",
 )
 UNIT_POLICY = "verified_same_pdf_cell_v1"
+PHYSICAL_UNIT_REGISTRY_POLICY = "ncr_dpi_verified_physical_units_v1"
+# Only denominators named in the tracked DPI source mapping (kg, piece, liter)
+# and its explicit oil package specifications (350, 500, and 1,000 mL).
+# A package keeps its printed amount and its own series identity.
+_PHYSICAL_UNIT_ALIASES = {
+    "kg": ("kg", "kilogram", "kilograms", "per kg", "p/kg"),
+    "piece": ("piece", "pieces", "pc", "pcs", "per piece", "p/piece"),
+    "liter": (
+        "liter", "liters", "litre", "litres", "l", "per liter", "per litre",
+        "p/liter", "p/litre", "1l", "1 l", "1 liter", "1 litre", "1 liter/bottle",
+    ),
+    "350ml": ("350ml", "350 ml", "350ml/bottle", "350 ml/bottle"),
+    "500ml": ("500ml", "500 ml", "500ml/bottle", "500 ml/bottle"),
+    "1000ml": (
+        "1000ml", "1000 ml", "1,000ml", "1,000 ml",
+        "1000ml/bottle", "1000 ml/bottle", "1,000ml/bottle", "1,000 ml/bottle",
+    ),
+}
+CANONICAL_PHYSICAL_UNITS = frozenset(_PHYSICAL_UNIT_ALIASES)
+_UNIT_BY_ALIAS = {alias: unit for unit, aliases in _PHYSICAL_UNIT_ALIASES.items() for alias in aliases}
 UNKNOWN = {"", "unknown", "unspecified", "n/a", "null", "none", "nan", "?", "-"}
-UNKNOWN_UNIT = UNKNOWN | {"unit", "per unit", "p/unit"}
+_MISSING_UNIT_LABELS = UNKNOWN | {
+    "unit", "per unit", "p/unit", "(p/unit)", "unit (p/unit)",
+    "price per unit", "retail price per unit (p/unit)",
+}
 STAMP = r"[A-Za-z]+-[0-9]{1,2}-[0-9]{4}"
 DPI_NAME = re.compile(
     rf"(?:Daily-Price-Index-{STAMP}|{STAMP}-DPI)(?:-[A-Za-z0-9]+)*\.pdf", re.I,
@@ -68,18 +91,22 @@ def _text(value, unknown=UNKNOWN):
     )
 
 
-def _unit(value, normalize_unit):
-    if not _text(value, UNKNOWN_UNIT):
+def _unit_token(value):
+    # Normalize spelling/case and spacing only; never scale or infer a basis.
+    return re.sub(r" */ *", "/", re.sub(r" +", " ", value.strip().casefold()))
+
+
+def _unit(value):
+    if not _text(value) or not value.isascii():
         return None
-    normalized = normalize_unit(value)
-    return normalized if _text(normalized, UNKNOWN_UNIT) else None
+    return _UNIT_BY_ALIAS.get(_unit_token(value))
 
 
 def _missing_unit(value):
     return (
         value is None or value is pd.NA or
         isinstance(value, (float, np.floating)) and np.isnan(value) or
-        isinstance(value, str) and value.strip().casefold() in UNKNOWN_UNIT
+        isinstance(value, str) and _unit_token(value) in _MISSING_UNIT_LABELS
     )
 
 
@@ -136,7 +163,7 @@ def _observed_candidate(row):
             or str(row["observation_kind"]).casefold() in {"observed", "actual"})
 
 
-def _index_review(evidence, cutoff, cutoff_day, normalize_unit, source_date):
+def _index_review(evidence, cutoff, cutoff_day, source_date):
     accepted = defaultdict(list)
     mapped_cells = defaultdict(set)
     rejected = Counter()
@@ -151,10 +178,10 @@ def _index_review(evidence, cutoff, cutoff_day, normalize_unit, source_date):
             rejected["review_not_available_by_cutoff"] += 1
             continue
         key = _identity(row)
-        unit = _unit(row["unit"], normalize_unit)
+        unit = _unit(row["unit"])
         amount = _price(row["price_index"])
         if (
-            key is None or unit is None or _unit(row["source_unit"], normalize_unit) != unit
+            key is None or unit is None or _unit(row["source_unit"]) != unit
             or amount is None or not _observed_candidate(row)
         ):
             rejected["invalid_reviewed_observation_or_unit"] += 1
@@ -180,7 +207,7 @@ def _index_review(evidence, cutoff, cutoff_day, normalize_unit, source_date):
     return accepted, dict(sorted(rejected.items()))
 
 
-def _select_rows(raw, review, cutoff_day, normalize_unit, source_date):
+def _select_rows(raw, review, cutoff_day, source_date):
     candidates = defaultdict(list)
     rejected = Counter()
     for row in raw.to_dict("records"):
@@ -211,7 +238,7 @@ def _select_rows(raw, review, cutoff_day, normalize_unit, source_date):
         if row["source_pdf"] != evidence["source_pdf"]:
             rejected["same_row_source_mismatch"] += 1
             continue
-        known_unit = _unit(row["unit"], normalize_unit)
+        known_unit = _unit(row["unit"])
         if (not _missing_unit(row["unit"]) and known_unit != unit) or amount != reviewed_amount:
             rejected["reviewed_price_or_explicit_unit_mismatch"] += 1
             continue
@@ -233,13 +260,16 @@ def _select_rows(raw, review, cutoff_day, normalize_unit, source_date):
     return pd.DataFrame.from_records(rows), dict(sorted(rejected.items()))
 
 
-def prepare_verified_price_panel(raw, reviewed_cells, cutoff, *, normalize_unit, source_date, canonicalize):
+def prepare_verified_price_panel(raw, reviewed_cells, cutoff, *, source_date, canonicalize,
+                                 normalize_unit=None):
     """Return review-attested single-origin inputs and aggregate evidence.
 
     Only an exact reviewed cell for the same raw series/date/source/value may
     supply a missing unit. Run separately for each origin, not once at a later
     cutoff then sliced for earlier dates. Do not supply reserved holdout rows.
     Report date never stands in for a verified publication or ingestion time.
+    The former normalize_unit hook remains accepted for call compatibility
+    but is not used: only the reviewed physical registry can map a unit.
     """
     if not set(RAW_FIELDS).issubset(raw.columns) or not set(REVIEW_FIELDS).issubset(reviewed_cells.columns):
         raise ValueError("Verified price inputs require canonical raw rows and reviewed PDF cell fields")
@@ -247,13 +277,13 @@ def prepare_verified_price_panel(raw, reviewed_cells, cutoff, *, normalize_unit,
         raise ValueError("Duplicate input columns in verified price preparation")
     cutoff = _time(cutoff)
     cutoff_day = cutoff.tz_convert("Asia/Manila").date()
-    review, review_rejections = _index_review(reviewed_cells, cutoff, cutoff_day, normalize_unit, source_date)
-    selected, raw_rejections = _select_rows(raw, review, cutoff_day, normalize_unit, source_date)
+    review, review_rejections = _index_review(reviewed_cells, cutoff, cutoff_day, source_date)
+    selected, raw_rejections = _select_rows(raw, review, cutoff_day, source_date)
     if selected.empty:
         raise ValueError(f"No eligible reviewed price observations: {raw_rejections}")
 
     def prepared_for_origin(frame):
-        scoped, _ = _select_rows(frame, review, cutoff_day, normalize_unit, source_date)
+        scoped, _ = _select_rows(frame, review, cutoff_day, source_date)
         if scoped.empty:
             raise ValueError("No eligible reviewed price observations")
         return canonicalize(scoped)
@@ -280,6 +310,7 @@ def prepare_verified_price_panel(raw, reviewed_cells, cutoff, *, normalize_unit,
     return panel, {
         "status": "prepared_verified_inputs_for_review",
         "unit_identity_policy": UNIT_POLICY,
+        "physical_unit_registry_policy": PHYSICAL_UNIT_REGISTRY_POLICY,
         "origin_report_date_manila": cutoff_day.isoformat(),
         "available_strictly_before_utc": cutoff.isoformat(),
         "source_authenticated_by_this_step": False,

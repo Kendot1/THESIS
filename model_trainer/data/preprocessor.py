@@ -153,7 +153,7 @@ class DataPreprocessor:
 
         return prepare_verified_price_panel(
             raw, reviewed_cells, available_through,
-            normalize_unit=normalize_unit, source_date=source_date,
+            source_date=source_date,
             canonicalize=lambda rows: self.validate(rows, _verified_units_only=True),
         )
 
@@ -167,13 +167,14 @@ class DataPreprocessor:
         for col in SERIES_KEY:
             df[col] = df[col].fillna('Unknown').astype(str).str.strip()
         df['product_variant'] = df.product_variant.replace({'': 'Standard', 'Unknown': 'Standard', 'null': 'Standard'})
-        df['unit'] = df.unit.map(normalize_unit)
         if _verified_units_only:
-            ambiguous = {'', 'unknown', 'unspecified', 'null', 'none', 'nan', 'n/a', 'unit', 'per unit', 'p/unit'}
-            if df.unit.isin(ambiguous).any():
-                raise ValueError('Verified prospective inputs require explicit reviewed physical units')
+            from evaluation.verified_price_inputs import CANONICAL_PHYSICAL_UNITS
+
+            if not df.unit.isin(CANONICAL_PHYSICAL_UNITS).all():
+                raise ValueError('Verified prospective inputs require registered canonical physical units')
         else:
             # Frozen bundles and legacy callers must retain their original preprocessing.
+            df['unit'] = df.unit.map(normalize_unit)
             oil_size = df.product_category.eq('Oils') & df.product_variant.str.lower().isin(['1l', '350ml'])
             df.loc[oil_size & df.product_variant.str.lower().eq('1l'), 'unit'] = 'liter'
             df.loc[oil_size & df.product_variant.str.lower().eq('350ml'), 'unit'] = '350ml'

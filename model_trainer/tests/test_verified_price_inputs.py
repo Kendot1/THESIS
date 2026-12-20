@@ -1,10 +1,12 @@
 """No-fit tests for the public verified prospective preparation boundary."""
 
+import hashlib
 from pathlib import Path
 import sys
 import types
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pandas as pd
 
@@ -31,10 +33,14 @@ def raw_row(day=FIRST, product=BEAN, unit="unknown", price="39.00", **changes):
 
 
 def cell(day=FIRST, product=BEAN, unit="kg", price="39.00", **changes):
+    row = raw_row(day, product, unit, price)
+    # Fictional PDF contents differ by document path, not by its hostname alias.
+    document = urlsplit(changes.get("source_pdf", row["source_pdf"])).path
+    digest = hashlib.sha256(f"synthetic PDF contents: {document}".encode()).hexdigest()
     return {
-        **raw_row(day, product, unit, price),
+        **row,
         "pdf_report_date": day, "market": "NCR", "statistic": "ncr_prevailing_retail",
-        "source_unit": unit, "pdf_sha256": "a" * 64, "pdf_page": "1",
+        "source_unit": unit, "pdf_sha256": digest, "pdf_page": "1",
         "pdf_cell": f"row for {product}: prevailing", "mapping_ref": "synthetic-map-record",
         "captured_at": day + "T18:00:00+08:00", "reviewed_at": day + "T19:00:00+08:00",
         **changes,
@@ -79,6 +85,7 @@ class VerifiedPriceInputTests(unittest.TestCase):
         self.assertEqual(result.reviewed_pdf_cell.tolist(), [f"row for {BEAN}: prevailing"])
         self.assertEqual(result.unit_evidence_captured_at_utc.tolist(), ["2026-12-19T10:00:00+00:00"])
         self.assertEqual(audit["unit_identity_policy"], "verified_same_pdf_cell_v1")
+        self.assertEqual(audit["physical_unit_registry_policy"], "ncr_dpi_verified_physical_units_v1")
         self.assertIs(audit["training_authorized"], False)
         self.assertIs(audit["publication_authorized"], False)
         self.assertIs(audit["source_authenticated_by_this_step"], False)
@@ -186,6 +193,82 @@ class VerifiedPriceInputTests(unittest.TestCase):
                 self.assertEqual(panel.product_name.tolist(), [ANCHOR])
                 self.assertEqual(audit["review_rejections"], excluded)
                 self.assertEqual(audit["raw_rejections"], {reason: 1})
+
+    def test_registered_dpi_denominators_keep_their_basis_price_and_origin(self):
+        examples = [
+            ("P / kg", "kilograms", "per kg", "kg"),
+            ("PCS", "piece", "P/piece", "piece"),
+            ("1 L", "litre", "P / liter", "liter"),
+            ("350 ml / bottle", "350ml", "350 mL", "350ml"),
+            ("500ml/bottle", "500ml", "500 ml", "500ml"),
+            ("1,000 ml/bottle", "1000ml", "1000 mL", "1000ml"),
+        ]
+        for raw_unit, reviewed, source_unit, expected in examples:
+            with self.subTest(unit=expected):
+                panel, _ = self.prepare(
+                    [raw_row(unit=raw_unit, price="39.50", origin="Imported")],
+                    [cell(unit=reviewed, price="39.50", source_unit=source_unit, origin="Imported")],
+                )
+                self.assertEqual(panel.unit.tolist(), [expected])
+                self.assertEqual(panel.observed_price.tolist(), [39.50])
+                self.assertEqual(panel.origin.tolist(), ["Imported"])
+
+    def test_generic_raw_heading_can_only_be_resolved_by_the_exact_physical_receipt(self):
+        for placeholder in ("P / unit", "(P / UNIT)", "Unit (P/UNIT)",
+                            "Retail Price per Unit (P / unit)"):
+            with self.subTest(placeholder=placeholder):
+                panel, _ = self.prepare([raw_row(unit=placeholder)], [cell()])
+                self.assertEqual(panel.unit.tolist(), ["kg"])
+                panel, audit = self.with_anchor(raw_row(unit=placeholder), [])
+                self.assertEqual(panel.product_name.tolist(), [ANCHOR])
+                self.assertEqual(audit["raw_rejections"], {"same_row_review_missing_at_cutoff": 1})
+
+    def test_agreeing_unregistered_receipt_denominators_are_not_physical_proof(self):
+        for label in ("P / unit", "price per unit", "ml", "bottle", "bag", "750ml", "1.5L", "g", "kg/piece"):
+            with self.subTest(label=label):
+                panel, audit = self.with_anchor(raw_row(unit=label), [cell(unit=label)])
+                self.assertEqual(panel.product_name.tolist(), [ANCHOR])
+                self.assertEqual(audit["review_rejections"], {
+                    "invalid_reviewed_observation_or_unit": 1,
+                })
+
+    def test_unregistered_explicit_or_different_package_basis_cannot_be_overwritten(self):
+        for raw_unit, reviewed in (("bottle", "350ml"), ("750ml", "500ml"),
+                                   ("1000ml", "liter")):
+            with self.subTest(raw_unit=raw_unit, reviewed=reviewed):
+                panel, audit = self.with_anchor(raw_row(unit=raw_unit), [cell(unit=reviewed)])
+                self.assertEqual(panel.product_name.tolist(), [ANCHOR])
+                self.assertEqual(audit["raw_rejections"], {
+                    "reviewed_price_or_explicit_unit_mismatch": 1,
+                })
+
+    def test_distinct_reviewed_units_on_same_day_remain_ambiguous(self):
+        rows = [raw_row(product=ANCHOR), raw_row(unit="kg"), raw_row(unit="piece", price="19")]
+        receipts = [cell(product=ANCHOR), cell(pdf_cell="kg cell"),
+                    cell(unit="piece", price="19", pdf_cell="piece cell")]
+        panel, audit = self.prepare(rows, receipts)
+        self.assertEqual(panel.product_name.tolist(), [ANCHOR])
+        self.assertEqual(audit["raw_rejections"], {"ambiguous_same_row_review": 2})
+
+    def test_only_opt_in_canonicalizer_requires_a_registered_unit(self):
+        df = pd.DataFrame([raw_row(unit="P / unit")])
+        self.assertEqual(self.processor.validate(df).unit.tolist(), ["p / unit"])
+        with self.assertRaisesRegex(ValueError, "registered canonical physical units"):
+            self.processor.validate(df, _verified_units_only=True)
+
+    def test_legacy_normalize_hook_is_accepted_but_cannot_admit_a_denominator(self):
+        raw = pd.DataFrame([raw_row(product=ANCHOR), raw_row(unit="carton")])
+        review = pd.DataFrame([cell(product=ANCHOR), cell(unit="carton")])
+        def legacy_hook(value):
+            raise AssertionError("the legacy unit normalizer must not be called")
+
+        panel, audit = inputs.prepare_verified_price_panel(
+            raw, review, CUTOFF, normalize_unit=legacy_hook,
+            source_date=lambda _: pd.Timestamp(FIRST),
+            canonicalize=lambda rows: self.processor.validate(rows, _verified_units_only=True),
+        )
+        self.assertEqual(panel.product_name.tolist(), [ANCHOR])
+        self.assertEqual(audit["review_rejections"], {"invalid_reviewed_observation_or_unit": 1})
 
     def test_same_day_proof_conflicting_document_version_blocks(self):
         revised = DA + "Daily-Price-Index-December-19-2026-r2.pdf"

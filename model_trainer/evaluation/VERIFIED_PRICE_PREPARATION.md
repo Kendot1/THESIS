@@ -44,13 +44,23 @@ the independently reviewed canonical physical "unit", plus:
 | --- | --- |
 | "pdf_report_date" | Report date visually verified in the PDF header |
 | "market", "statistic" | "NCR" and "ncr_prevailing_retail" from the official Daily Price Index, not an average or a Retail Price Range PDF |
-| "source_unit" | Independently verified physical source unit, equivalent to "unit"; generic P/unit is not enough |
+| "source_unit" | Independently verified physical source denominator, matching "unit" through the explicit registry; generic P/unit is not evidence |
 | "pdf_sha256", "pdf_page", "pdf_cell" | Digest of the reviewed PDF revision, page, and unique cell reference |
 | "mapping_ref" | Record of the independently checked source-to-canonical series mapping |
 | "captured_at", "reviewed_at" | Actual recorded capture and completed review with explicit UTC offsets; both strictly before the cutoff and in chronological order |
 
 A receipt is for the **exact** product, variant, origin, date, document, and
 price in the candidate row. Only that receipt may resolve a missing unit.
+The versioned NCR DPI registry currently allows only kg, piece, liter, and
+the tracked 350 mL, 500 mL, and 1,000 mL package denominations, with explicit
+equivalent spellings from the [DPI source mapping](../../scraper/build_daily_price_index_sql.py).
+A generic raw heading such as P / unit is missing, not a physical denominator
+for either receipt field. Bare mL, bottle, pack, and unregistered package
+sizes are withheld even if both receipt fields agree. Registered milliliter
+package prices retain their published amounts and distinct units, with no
+conversion to a liter series.
+The receipt, not a product name or origin label, supplies the unit. The
+preparation audit reports the same-row policy and the physical registry version.
 No other day's unit, legacy product-specific default, or sole unit in a
 future panel may decide the row's unit. An explicit unit that disagrees with
 the receipt, competing reviewed cells, reused cells, and duplicate eligible
