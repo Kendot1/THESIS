@@ -1,8 +1,26 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import {loadTs} from './load-ts.mjs';
-const data=loadTs('../app/lib/data.ts');
-const {marketAnalysisForecasts}=loadTs('../app/lib/market-analysis.ts',{'./data':data});
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import * as data from '../app/lib/data.ts';
+
+// Node's test runner does not resolve market-analysis.ts's extensionless "./data" import.
+// Compile only that module and bind its import to the real data module, not a test stub.
+const source = new URL('../app/lib/market-analysis.ts', import.meta.url);
+const { outputText } = ts.transpileModule(readFileSync(source, 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+});
+const exports = {};
+runInNewContext(outputText, {
+  exports,
+  require(name) {
+    if (name === './data') return data;
+    throw new Error(`Unexpected eager import: ${name}`);
+  },
+}, { filename: source.href });
+const { marketAnalysisForecasts } = exports;
+
 test('published 7/4/1 payload displays persisted weekly and monthly means without 30 daily rows',()=>{
  const origin='2026-11-10';
  const periods=data.forecastTargetDate;
