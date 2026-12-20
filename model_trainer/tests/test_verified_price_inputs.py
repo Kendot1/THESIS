@@ -202,6 +202,58 @@ class VerifiedPriceInputTests(unittest.TestCase):
         self.assertEqual(panel.product_name.tolist(), [ANCHOR])
         self.assertEqual(audit["review_rejections"], {"reviewed_pdf_cell_reused": 2})
 
+    def test_same_physical_pdf_cell_under_url_aliases_cannot_prove_two_series(self):
+        other_product = "Fixture Tomato"
+        url = raw_row()["source_pdf"]
+        alias = url.replace("www.da.gov.ph", "da.gov.ph")
+        shared_cell = "table 2: R9, prevailing"
+        panel, audit = self.prepare(
+            [raw_row(product=ANCHOR), raw_row(), raw_row(product=other_product, source_pdf=alias)],
+            [cell(product=ANCHOR), cell(pdf_cell=shared_cell),
+             cell(product=other_product, source_pdf=alias, pdf_cell=shared_cell)],
+        )
+        self.assertEqual(panel.product_name.tolist(), [ANCHOR])
+        self.assertEqual(audit["review_rejections"], {"reviewed_pdf_cell_reused": 2})
+
+    def test_distinct_physical_cells_under_allowed_aliases_are_retained(self):
+        other_product = "Fixture Tomato"
+        url = raw_row()["source_pdf"]
+        alias = url.replace("www.da.gov.ph", "da.gov.ph")
+        shared_cell = "table 2: R9, prevailing"
+        for difference in ({"pdf_cell": "table 2: R10, prevailing"}, {"pdf_page": "2"},
+                           {"pdf_sha256": "b" * 64}):
+            with self.subTest(difference=difference):
+                second = cell(product=other_product, source_pdf=alias, pdf_cell=shared_cell)
+                panel, audit = self.prepare(
+                    [raw_row(), raw_row(product=other_product, source_pdf=alias)],
+                    [cell(pdf_cell=shared_cell), {**second, **difference}],
+                )
+                self.assertEqual(panel.product_name.tolist(), [BEAN, other_product])
+                self.assertEqual(audit["review_rejections"], {})
+
+    def test_aliases_do_not_weaken_exact_source_match_or_disambiguate_two_receipts(self):
+        url = raw_row()["source_pdf"]
+        alias = url.replace("www.da.gov.ph", "da.gov.ph")
+        for proofs, reason in (([cell(source_pdf=alias)], "same_row_source_mismatch"),
+                               ([cell(), cell(source_pdf=alias)], "ambiguous_same_row_review")):
+            with self.subTest(reason=reason):
+                panel, audit = self.with_anchor(raw_row(), proofs)
+                self.assertEqual(panel.product_name.tolist(), [ANCHOR])
+                self.assertEqual(audit["raw_rejections"], {reason: 1})
+
+    def test_late_alias_receipt_does_not_quarantine_a_cell_before_its_review(self):
+        other_product = "Fixture Tomato"
+        url = raw_row()["source_pdf"]
+        alias = url.replace("www.da.gov.ph", "da.gov.ph")
+        shared_cell = "table 2: R9, prevailing"
+        panel, audit = self.prepare(
+            [raw_row(), raw_row(product=other_product, source_pdf=alias)],
+            [cell(pdf_cell=shared_cell), cell(product=other_product, source_pdf=alias,
+                                             pdf_cell=shared_cell, reviewed_at=CUTOFF)],
+        )
+        self.assertEqual(panel.product_name.tolist(), [BEAN])
+        self.assertEqual(audit["review_rejections"], {"review_not_available_by_cutoff": 1})
+
     def test_duplicate_raw_observed_rows_are_not_collapsed_into_proof(self):
         panel, audit = self.prepare(
             [raw_row(product=ANCHOR), raw_row(), raw_row()],

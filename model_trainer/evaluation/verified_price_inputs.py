@@ -169,7 +169,9 @@ def _index_review(evidence, cutoff, cutoff_day, normalize_unit, source_date):
         ):
             rejected["unverified_review_metadata"] += 1
             continue
-        source_cell = (row["source_pdf"], row["pdf_sha256"], str(row["pdf_page"]), row["pdf_cell"])
+        # A URL alias can point to the same reviewed PDF bytes and physical cell.
+        # Keep exact raw/review URL matching in _select_rows, not in the reuse key.
+        source_cell = (str(row["pdf_sha256"]), str(row["pdf_page"]), row["pdf_cell"])
         mapped_cells[source_cell].add((key, day))
         accepted[key, day].append((unit, amount, captured, reviewed, row))
     conflicted_keys = {key for keys in mapped_cells.values() if len(keys) != 1 for key in keys}
