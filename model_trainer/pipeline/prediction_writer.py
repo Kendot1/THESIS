@@ -11,7 +11,7 @@ import pandas as pd
 from supabase import create_client
 
 from config.settings import get_settings
-from data.fetcher import DataFetcher
+from data.fetcher import DataFetcher, iso_report_date
 from data.preprocessor import DataPreprocessor, SERIES_KEY
 from features.builder import FeatureBuilder
 from models.registry import ModelRegistry
@@ -623,26 +623,28 @@ class PredictionWriter:
     def run(self, horizon="monthly", origin_date=None):
         if horizon not in HORIZON_MAP:
             raise ValueError(f"Unsupported forecast mode: {horizon}")
-        registry = ModelRegistry.get().load_all()
+        # This entry point publishes a live vintage, not a historical replay.
+        issue_day = datetime.now(PH_TIME).date().isoformat()
+        if origin_date is not None and iso_report_date(str(origin_date)) != issue_day:
+            raise ValueError(f"Publication origin must match today's Manila issue date ({issue_day})")
+        latest = self.fetcher.fetch_latest_date()
+        if latest is None:
+            raise RuntimeError("No dated price rows are available for forecast publication")
+        if iso_report_date(latest) > issue_day:
+            raise ValueError(f"Latest price report date {latest} is after Manila issue date {issue_day}")
+
         product_ids = self._product_ids()
         self.check_schema(product_ids)
-        quality_metrics = self._quality_metrics(registry.run_id, product_ids)
-        today = pd.Timestamp(datetime.now(PH_TIME).date())
-        latest_date_str = self.fetcher.fetch_latest_date()
-        latest_date = pd.Timestamp(latest_date_str) if latest_date_str else today
-        if origin_date:
-            effective_origin = pd.Timestamp(origin_date)
-        else:
-            effective_origin = max(today, latest_date)
-        raw = self.fetcher.fetch_all(through_date=effective_origin.date().isoformat())
-        report_dates = pd.to_datetime(raw.get("report_date"), errors="coerce").dropna()
-        if report_dates.empty:
+        issue_origin = pd.Timestamp(issue_day)
+        raw = self.fetcher.fetch_all(through_date=issue_day)
+        if raw.empty or "report_date" not in raw:
             raise RuntimeError("No dated price rows are available for forecast publication")
-        # Issue date is Manila today or the latest available database report date.
-        # Some rows are copied forward from their source PDF; validate() keeps
-        # those rows out of observed labels, while the causal fill limit decides
-        # whether their source price is still recent enough to use as an input.
-        issue_origin = effective_origin
+        report_dates = pd.to_datetime(raw["report_date"], errors="coerce")
+        if report_dates.isna().any() or (report_dates > issue_origin).any():
+            raise ValueError("Price rows must have report dates on or before the Manila issue date")
+
+        registry = ModelRegistry.get().load_all()
+        quality_metrics = self._quality_metrics(registry.run_id, product_ids)
         horizon_days = 30
         clean = self.preprocessor.validate(raw)
         clean = self._extend_inputs_to_origin(
@@ -784,15 +786,23 @@ class PredictionWriter:
         payload = {
             "p_run_id": run_id,
             "p_model_run_id": registry.run_id,
-            "p_generated_at": datetime.now(timezone.utc).isoformat(),
             "p_horizon": horizon_days,
             "p_rows": rows,
             "p_metrics": quality_metrics,
         }
         quality_metrics_published = True
         payload["p_metrics"]["forecast_products"] = forecast_products
+
+        def submission_time():
+            now = datetime.now(timezone.utc)
+            if now.astimezone(PH_TIME).date().isoformat() != issue_day:
+                raise RuntimeError("Manila issue date changed; refusing to submit this forecast vintage")
+            return now.isoformat()
+
         result = None
         for attempt in range(3):
+            # Recheck the real clock for every dispatch, but preserve the first timestamp.
+            payload.setdefault("p_generated_at", submission_time())
             try:
                 result = self.db.rpc("publish_forecast_run_with_metrics", payload).execute()
                 break
@@ -816,6 +826,7 @@ class PredictionWriter:
                 if metrics_rpc_missing:
                     # Preserve normal forecast publishing during migration rollout;
                     # quality metrics become available after the migration is applied.
+                    submission_time()
                     legacy_payload = {key: value for key, value in payload.items()
                                       if key != "p_metrics"}
                     try:

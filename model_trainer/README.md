@@ -210,6 +210,12 @@ read-only mission.
     # Upload the active immutable bundle; the remote pointer is written last.
     python -m utils.r2_sync upload
 
+`predict` writes a live forecast, not a historical replay. Its issue date is
+today in Manila. If supplied, `--origin YYYY-MM-DD` must match that day. A
+future-dated price report stops publication; it does not advance the clock.
+For historical QA, inspect saved results with `evaluate` or `baseline-report`.
+`preview --through` limits which observations are read, not the issue date.
+
 Incremental mode intentionally performs a fresh fit. Warm-starting a model after
 recomputing categorical mappings and normalization would mix incompatible
 training contracts.

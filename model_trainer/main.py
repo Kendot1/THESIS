@@ -273,7 +273,7 @@ def main():
     predict.add_argument("--horizon", choices=["daily", "weekly", "monthly"],
                          default="monthly")
     predict.add_argument("--origin", type=iso_report_date,
-                         help="Forecast origin date (defaults to latest available report date)")
+                         help="Publish for today's Manila date; an explicit origin must match that date")
     predict.set_defaults(func=cmd_predict)
     preview = commands.add_parser("preview")
     preview.add_argument("--horizon", choices=["daily", "weekly", "monthly"],
