@@ -293,6 +293,8 @@ def compare_weekly_volatility(
     result = {
         "contract": CONTRACT, "status": "descriptive_matched_development" if complete else "withheld_incomplete_coverage",
         "target_definition": TARGET_DEFINITION, "coverage": coverage,
+        "target_price_basis": "mean_of_seven_reviewed_daily_ncr_product_index_values",
+        "retail_market_membership_verified": False,
         "origins": sorted(inputs), "series": sorted(floors), "reserved_from": price_report["reserved_from"],
         "material_move_by_series": dict(sorted(material_move_by_series.items())),
         "amplitude_tolerance": amplitude_tolerance, "by_series": None,

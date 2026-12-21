@@ -23,3 +23,23 @@ The private ZIP contains two inert files (`source-index.bin`, `source-pdf.bin`) 
 The offline Python function `scraper.quarantined_ncr_dpi.inspect_quarantined_ncr_dpi(pdf_bytes, requested_date, source_url, expected_sha256)` accepts an existing PDF in memory, a `datetime.date`, its canonical DA `Month-Day-Year-DPI-AFC.pdf` URL, and the SHA-256 from the original capture. It never downloads a file. Supply the recorded digest, not a new digest computed from potentially changed bytes.
 
 It checks the exact first-page NCR title, calendar date and weekday, wet-market retail caption and the three column headings in their own ruled cells. A pass returns header evidence only. Failure names the gate and does not relax it. Neither result writes a receipt, parses observations, establishes a commodity’s physical unit or publication time, or changes quarantine, strict staging, the database or model. Other report layouts are outside this check; the existing explicit-field staging and raw quarantine commands are unchanged.
+
+## Verify a header against its saved listing
+
+Use `scraper.quarantined_ncr_dpi.inspect_listed_ncr_dpi_header` when you kept **both** original byte streams and their independently recorded SHA-256 fingerprints. This separate, offline check supports the two witnessed filename layouts: `Month-Day-Year-DPI-AFC.pdf` and `Daily-Price-Index-Month-Day-Year.pdf`. Use the exact recorded URLs and a real `datetime.date`. For example, given the two original byte streams and the values from their capture:
+
+```python
+from scraper.quarantined_ncr_dpi import inspect_listed_ncr_dpi_header
+
+header = inspect_listed_ncr_dpi_header(
+    pdf_bytes, requested=report_date,
+    listing_url=capture["listing_url"], listing_content=index_bytes,
+    expected_listing_sha256=capture["files"]["source-index.bin"]["sha256"],
+    listed_pdf_url=capture["listed_pdf_url"], download_url=capture["download_url"],
+    expected_sha256=capture["files"]["source-pdf.bin"]["sha256"],
+)
+```
+
+The saved listing must visibly place the requested year’s index under **Daily Price Index**. One exact-date link must agree with both the retained PDF’s listed and final URLs; a different final URL, conflicting revision, hidden date or wrong report category is held before PDF decoding. Canonical absolute or root-relative links are supported. Root-relative links resolve against the captured listing host; a page with an explicit HTML base URL is held rather than guessed. A link inside a select, datalist, option or text-entry control is not a navigable directory entry. Static HTML visibility is checked, not external CSS. Only the two exact filename spellings for the date (day without leading zero) are supported here; the older raw-only `-DPI.pdf` name is not. Page one must independently identify the Department of Agriculture, NCR, the requested date/weekday, the wet-market retail statistic, and its three ruled column roles. An additional month/day/year calendar date above the first table, including an abbreviated month (for example, `Dec. 20, 2026` or `20 Dec 2026`), is held even if it repeats the same day. Edition counts and text below the first table are not alternative header dates. The primary printed date still requires the unabbreviated month and matching weekday.
+
+A successful result says **header verified only**. It does not verify a price, establish a physical unit from `P/UNIT`, establish historical publication time, or authorize ingestion or training. No fallback is invoked when evidence is absent. Neither the AFC-only API nor the separate row verifier changes its source policy; the listing-bound result is not a row-verification receipt.

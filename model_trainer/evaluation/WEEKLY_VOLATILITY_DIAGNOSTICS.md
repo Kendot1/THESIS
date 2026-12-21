@@ -56,6 +56,16 @@ withholds all model metrics and keeps the expected/matched coverage counts.
 Extra, malformed or duplicate keys are rejected. A scope crossing the reserved
 boundary is rejected before inspecting target or forecast values.
 
+## What is matched?
+
+The four forecasts for each origin and model are matched by the five-part product series and the same complete calendar weeks. Their observed target is the mean of seven reviewed daily **NCR product-level index values**, not the mean for a fixed set of retail markets. `market = NCR` names a region, not a market ID. A PDF cell and edition identify the published value; they do not identify which markets contributed to it. Even an unchanged count of reporting markets would not establish that they were the same markets.
+
+The strict diagnostic’s `target_price_basis` describes the seven-day label it **requires**, even when a report is withheld. It is not a statement that seven prices were found. Check `coverage.complete_reviewed_truth` and `status` to see whether the required labels and forecasts were present.
+
+The older direct-versus-active [period comparison](compare_horizon_periods_active.py) requires the incumbent’s **forecast path** to span the full period, not seven days of observed prices. A week can qualify with four observed days. The two observed period means must agree within absolute tolerance `1e-8` (`rtol=0`); the two lists of contributing dates are not compared. Its scores do not establish seven-day-complete actuals or a fixed market cohort.
+
+A change in the published series, or an error against it, is meaningful for that index. It cannot by itself establish a price change at the same markets or show that the model captures within-market volatility. A separate [two-date market comparison](../../audits/market_cohort/README.md) needs matching, independently reviewed market rows for the same product, unit and statistic; it neither reconstructs the index nor supplies model labels.
+
 ## Read the results
 
 - Weekly level MAE is in PHP per recorded unit, reported separately for each

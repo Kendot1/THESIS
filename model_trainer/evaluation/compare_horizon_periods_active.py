@@ -2,9 +2,11 @@
 
 The incumbent is replayed at the candidate's exact origins. Its daily ensemble
 path is converted to period points with the same publisher aggregation used by
-production. Candidate and incumbent are scored only on common complete target
-periods and identical observed labels. This is historical development evidence,
-not a promotion or prospective-holdout evaluation.
+production. Candidate and incumbent must match on forecast keys and calendar
+period bounds. The incumbent forecast path must span the full period; actual
+observations may cover fewer dates. The two period means must agree within
+absolute tolerance 1e-8 (rtol=0). Neither the lists of observed dates nor the
+contributing retail markets are compared. This is historical development evidence only.
 """
 from __future__ import annotations
 
@@ -216,7 +218,10 @@ def compare(summary_path: Path, snapshot_path: Path, horizon: str,
             "units": "original PHP price units",
             "mape": "positive actuals only; nonpositive actuals excluded",
             "bias": "prediction minus actual; negative indicates underprediction",
-            "target": "same complete calendar target periods and observed labels",
+            "target": "same calendar bounds; full incumbent forecast path; observed product-series "
+                      "period means agree within absolute tolerance 1e-8 (rtol=0)",
+            "observed_date_sets_compared": False,
+            "retail_market_membership_verified": False,
             "candidate_rounding": "publisher-compatible two-decimal rounding before scoring",
         },
         "overall": overall,

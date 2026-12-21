@@ -14,6 +14,9 @@ _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
          "param", "source", "track", "wbr"}
 _NEVER_LABEL = {"template", "script", "style", "noscript", "head", "title", "desc", "metadata"}
+# These HTML controls expose text, not a report link in the directory.
+# Do not change legacy raw quarantine behavior.
+_NONLINK_REVIEW_CONTAINERS = {"datalist", "select", "optgroup", "option", "textarea"}
 _HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))"
                            r"\s*(?:!important\s*)?(?:;|$)", re.I)
 
@@ -38,9 +41,11 @@ def _mentions_requested_day(requested):
 
 class _ExactIndexSection(HTMLParser):
     """Bind each raw href to its own anchor text and a single requested-year heading."""
-    def __init__(self, year):
+    def __init__(self, year, *, review_listing_url=None):
         super().__init__(convert_charrefs=True)
         self.wanted = f"{year} daily price index"
+        self.review_listing_url = review_listing_url
+        self.outline = {}  # at most six visible heading ranks; only needed for listing-bound review
         self.heading = self.anchor = None
         self.section = False
         self.section_rank = None
@@ -49,7 +54,12 @@ class _ExactIndexSection(HTMLParser):
         self.stack = []  # retain ancestor visibility, including a template around the entire heading/link
 
     def handle_starttag(self, tag, attrs):
-        hidden = bool(self.stack and self.stack[-1][1]) or _hidden_here(tag, attrs)
+        if self.review_listing_url is not None and tag == "base" and any(k == "href" for k, _ in attrs):
+            # A saved page with an alternate document base would resolve relative
+            # URLs differently; never guess a browser's base in header review.
+            raise ValueError("Explicit HTML base URL is outside listing-bound review")
+        hidden = (bool(self.stack and self.stack[-1][1]) or _hidden_here(tag, attrs)
+                  or (self.review_listing_url is not None and tag in _NONLINK_REVIEW_CONTAINERS))
         if tag not in _VOID:
             self.stack.append((tag, hidden))
         if tag in _HEADINGS:
@@ -87,6 +97,13 @@ class _ExactIndexSection(HTMLParser):
             known_report = re.fullmatch(r"(?:[0-9]{4} )?(?:daily price index|daily retail price range|"
                                         r"daily cigarette price monitoring|noche buena price guide|weekly average prices)",
                                         heading_text) is not None
+            if self.review_listing_url is not None and not tainted:
+                # The stricter header review binds the year to the nearest
+                # visible ancestor heading, not to a similarly named category.
+                self.outline = {r: title for r, title in self.outline.items() if r < rank}
+                if wanted and (not self.outline or self.outline[max(self.outline)] != "daily price index"):
+                    raise ValueError("The requested year is not under the official Daily Price Index heading")
+                self.outline[rank] = heading_text
             if wanted and tainted:
                 raise ValueError("The requested DA index heading is hidden or contains hidden evidence")
             if tainted:
@@ -118,11 +135,14 @@ def _visible_day(label):
     return None
 
 
-def select_quarantine_index_link(listing_html, requested):
+def select_quarantine_index_link(listing_html, requested, *, review_listing_url=None):
     """No HTTP/PDF parsing. Refuse conflicting revisions and cross-series/date substitutions."""
     if type(requested) is not date:
         raise ValueError("Provide exactly one DA report date")
-    parser = _ExactIndexSection(requested.year)
+    if review_listing_url is not None and review_listing_url not in (
+            "https://www.da.gov.ph/price-monitoring/", "https://da.gov.ph/price-monitoring/"):
+        raise ValueError("Listing-bound review requires its exact captured official listing URL")
+    parser = _ExactIndexSection(requested.year, review_listing_url=review_listing_url)
     parser.feed(listing_html)
     parser.close()
     if parser.section_count != 1 or parser.heading is not None or parser.anchor is not None:
@@ -141,7 +161,7 @@ def select_quarantine_index_link(listing_html, requested):
     for href, label, tainted in parser.links:
         shown = _visible_day(label)
         try:
-            link = urljoin(DA_PRICE_MONITORING_PAGE, href)
+            link = urljoin(review_listing_url or DA_PRICE_MONITORING_PAGE, href)
             parts = urlsplit(link)
         except ValueError:
             if mentioned.search(label) or mentioned.search(href):
@@ -150,6 +170,8 @@ def select_quarantine_index_link(listing_html, requested):
         filename = parts.path.rsplit("/", 1)[-1].casefold()
         if not (mentioned.search(label) or mentioned.search(filename)):
             continue
+        if review_listing_url is not None and href not in (link, parts.path):
+            raise ValueError("A reviewed report link must be canonical absolute or root-relative")
         if tainted:
             raise ValueError("The requested DA row is hidden or its date evidence is not visible")
         if (parts.scheme != "https" or parts.netloc not in _DA_HOSTS or parts.query or parts.fragment

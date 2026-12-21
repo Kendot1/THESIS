@@ -109,6 +109,20 @@ class WeeklyVolatilityDiagnosticsTests(unittest.TestCase):
                      "training_authorized", "publication_authorized"):
             self.assertIs(result[flag], False)
 
+    def test_matching_forecast_keys_does_not_verify_retail_market_membership(self):
+        report = report_fixture()
+        # A report-wide count is not a list of contributing markets for a product/day.
+        report["label_panel"]["reported_market_count"] = 12
+        for observed_days, status in ((7, "descriptive_matched_development"),
+                                      (6, "withheld_incomplete_coverage")):
+            with self.subTest(observed_days=observed_days):
+                report["targets"][0]["observed_days"] = observed_days
+                result = self.run_comparison(report)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["target_price_basis"],
+                                 "mean_of_seven_reviewed_daily_ncr_product_index_values")
+                self.assertIs(result["retail_market_membership_verified"], False)
+
     def test_input_order_cannot_change_matched_metrics(self):
         report = report_fixture(origins=(ORIGIN, "2026-01-31"))
         result = self.run_comparison(report)
