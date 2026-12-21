@@ -44,3 +44,35 @@ python -B -m unittest -v scraper.test_reviewed_ncr_native_cell scraper.test_quar
 ```
 
 No original report, private receipt, credentials or network connection is needed for the tests. Passing synthetic tests does not certify a particular market price.
+
+## The listed `Daily-Price-Index-…` edition
+
+Use a **separate** offline entry for a `Daily-Price-Index-Month-Day-Year.pdf` file whose original listing, PDF and cell review have independently retained pins. It accepts exactly one **source-native** identity, not a database product ID:
+
+| `requested_identity` | Required native section | Exact commodity and specification |
+| --- | --- | --- |
+| `local_well_milled_rice` | Local commercial rice | `Well Milled` / `1-19% bran streak` |
+| `local_fresh_chilled_pork_belly` | Pork | `Belly (Liempo), Local` / `Fresh or Chilled` |
+
+```python
+from scraper.listed_ncr_native_cell import inspect_listed_ncr_cell
+
+observation = inspect_listed_ncr_cell(
+    pdf_bytes, requested_identity="local_well_milled_rice", report_date=reviewed_date,
+    listing_url=capture["listing_url"], listing_content=index_bytes,
+    expected_listing_sha256=capture["files"]["source-index.bin"]["sha256"],
+    listed_pdf_url=capture["listed_pdf_url"], download_url=capture["download_url"],
+    expected_source_sha256=capture["files"]["source-pdf.bin"]["sha256"],
+    review_bytes=approved_review_json_bytes, expected_review_sha256=independent_review_sha256,
+)
+```
+
+The independently reviewed UTF-8 JSON must have exactly `schema: foodcast-listed-ncr-native-cell-review/v1`, `source`, `listing`, `header`, `identity`, `row` and `unit`. The source, row and unit shapes are as above. `listing` stores its `url`, `sha256`, byte count `bytes`, `listed_pdf_url` and `download_url`. `header` is the **full** output (including all three cell boxes) from the separate [listing-bound header check](STAGE_DA_PDF.md#verify-a-header-against-its-saved-listing). The function reproduces that result from the pinned originals, not from the filename. The extra identity field is, for example:
+
+```json
+{"source_native_id":"local_well_milled_rice","region":"NCR","statistic":"ncr_prevailing_retail","category":"local commercial rice","product":"Well Milled","variant":"1-19% bran streak","origin":"Local","unit":"PHP/kg"}
+```
+
+The numbered table and row come from that **edition’s** prior review. The named full-width section must occur once on the target table and the labels must match the reviewed position. Within that section, a split category band, a missing commodity/specification label, a neighboring row with no price-cell glyphs, or an explicit alternative category in the label cells causes a hold rather than an origin guess. Neighboring numeric values are not decoded. This does not establish uniqueness across the entire PDF or identify individual markets. The terminal unit note must print the general peso/kg rule, and the named exceptions for oil, eggs and salt/sugar. A weight in a specification or a generic `P/UNIT` header is not a unit. A different layout, a third commodity, an incomplete review, a source with only a summary, or a changed edition is a **hold**, not permission to infer facts or reuse yesterday’s packet.
+
+The resulting price is a decimal string with source-native labels and provenance only. Neither this tool nor its tests verify a production database mapping, issue-time availability, a fixed market cohort, or a newly added December price. It does not create a sample, receipt or forecast. The original AFC verifier and strict collector are unchanged. Run `python -B -m unittest scraper.test_listed_ncr_native_cell` from the repository root to check the invented examples.

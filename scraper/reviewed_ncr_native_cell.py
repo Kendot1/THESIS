@@ -62,20 +62,17 @@ def _positive_index(v, hi):
     return type(v) is int and 1 <= v <= hi
 
 
-def _claims(native, day, url, digest, bundle_bytes, bundle_pin):
-    _check(type(day) is date and type(url) is str, "source_identity")
-    _pin(native, digest, 16 * 1024 * 1024, "capture_sha256")
+def _read_pinned_review(bundle_bytes, bundle_pin):
     _pin(bundle_bytes, bundle_pin, 16 * 1024, "review_bundle_sha256")
     try:
         bundle = json.loads(bundle_bytes.decode("utf-8"), object_pairs_hook=_unique,
                             parse_constant=_invalid_number)
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise ObservationHold("invalid_review_json") from None
-    _keys(bundle, "schema source header row unit")
-    _check(bundle["schema"] == "foodcast-ncr-native-row-review/v1", "evidence_schema")
-    source = {"sha256": digest, "printed_date": day.isoformat(), "url": url}
-    _check(bundle["source"] == source, "source_identity")
-    row, unit = bundle["row"], bundle["unit"]
+    return bundle
+
+
+def _check_row_unit(row, unit, source):
     _keys(row, "source page table section_row row section commodity specification")
     _check(row["source"] == source and _positive_index(row["page"], 64)
            and type(row["table"]) is int and row["table"] == 1
@@ -98,6 +95,18 @@ def _claims(native, day, url, digest, bundle_bytes, bundle_pin):
            and unit["note_page"] >= row["page"], "unit_evidence")
     _check(unit["note_text"] == "Agri-fishery commodities except egg: Peso per Kilogram",
            "unsupported_unit_rule")
+
+
+def _claims(native, day, url, digest, bundle_bytes, bundle_pin):
+    _check(type(day) is date and type(url) is str, "source_identity")
+    _pin(native, digest, 16 * 1024 * 1024, "capture_sha256")
+    bundle = _read_pinned_review(bundle_bytes, bundle_pin)
+    _keys(bundle, "schema source header row unit")
+    _check(bundle["schema"] == "foodcast-ncr-native-row-review/v1", "evidence_schema")
+    source = {"sha256": digest, "printed_date": day.isoformat(), "url": url}
+    _check(bundle["source"] == source, "source_identity")
+    row, unit = bundle["row"], bundle["unit"]
+    _check_row_unit(row, unit, source)
     # Match the independently reviewed complete header to the public verifier's
     # fresh result, including its date, official URL, statistic and column geometry.
     try:
@@ -143,7 +152,27 @@ def _shape(cells, bounds, page):
             and all(_near(a[2], b[0]) for a, b in zip(cells, cells[1:])))
 
 
-def _price(page, row):
+# Known DA category bands are *not* data rows just because a line happens
+# to split them into two or three ruled cells. This is a rejection vocabulary
+# for the narrowly listed rice/pork review, not a way to assign categories.
+_LISTED_SECTION_LABELS = frozenset({
+    "imported commercial rice", "local commercial rice", "commercial rice",
+    "imported", "local", "pork", "beef", "poultry", "corn", "corn products",
+    "legumes", "fish", "fish products", "livestock & poultry", "products",
+    "lowland vegetables", "highland vegetables", "spices", "fruits",
+    "other basic commodities", "beef meat products", "pork meat products",
+    "other livestock meat products", "poultry products",
+})
+
+
+def _has_glyph_geometry(page, box):
+    # Position only: do not decode, concatenate or interpret a neighboring amount.
+    x0, y0, x1, y1 = box
+    return any(x0 <= (ch["x0"] + ch["x1"]) / 2 < x1
+               and y0 <= (ch["top"] + ch["bottom"]) / 2 < y1 for ch in page.chars)
+
+
+def _price(page, row, *, listed=False):
     tables = page.find_tables(table_settings={"vertical_strategy": "lines",
                                                "horizontal_strategy": "lines"})
     _check(tables and not any(_near(t.bbox[1], tables[0].bbox[1]) for t in tables[1:]),
@@ -159,6 +188,16 @@ def _price(page, row):
     section = _boxes(table.rows[row["section_row"] - 1])
     _check(len(section) == 1 and _shape(section, table.bbox, page)
            and _cell_words(page, section[0]) == row["section"], "native_section")
+    if listed:
+        # The new source-specific schema cannot choose one of two sections of
+        # the same name in the target table. Inspect only full-width labels.
+        same_sections = []
+        for ordinal, other in enumerate(table.rows[1:], 2):
+            labels = _boxes(other)
+            if (len(labels) == 1 and _shape(labels, table.bbox, page)
+                    and _cell_words(page, labels[0]).casefold() == row["section"].casefold()):
+                same_sections.append(ordinal)
+        _check(same_sections == [row["section_row"]], "unique_native_section")
     # Match one identity within its native section. A later full-width band is
     # a new section; split/merged columns are not evidence for either a label
     # or a price. Inspect neighboring labels, never their amounts.
@@ -172,6 +211,15 @@ def _price(page, row):
                        for a, b in zip(cells, header)), "native_row_columns_or_section")
         commodity, spec = _cell_words(page, cells[0]), _cell_words(page, cells[1])
         _check(commodity.upper() != "COMMODITY", "repeated_table_header")
+        if listed:
+            # A three-column divider changes (or obscures) the governing native
+            # section. Do not cross it to select a later price under a prior origin.
+            labels = (commodity.casefold(), spec.casefold(), (commodity + " " + spec).casefold())
+            _check(bool(commodity and spec)
+                   and not any(label in _LISTED_SECTION_LABELS for label in labels),
+                   "ambiguous_split_section_or_missing_identity")
+            if (commodity, spec) != (row["commodity"], row["specification"]):
+                _check(_has_glyph_geometry(page, cells[2]), "ambiguous_split_section_or_missing_identity")
         if (commodity, spec) == (row["commodity"], row["specification"]):
             matches.append(ordinal)
             target = cells[2]
@@ -185,7 +233,7 @@ def _price(page, row):
     return format(value, "f")
 
 
-def _unit_note(page, attested):
+def _unit_note(page, attested, *, listed=False):
     tables = page.find_tables(table_settings={"vertical_strategy": "lines",
                                                "horizontal_strategy": "lines"})
     _check(bool(tables), "final_page_table_boundary")
@@ -194,15 +242,20 @@ def _unit_note(page, attested):
     _check(0 < len(chars) <= 6500, "final_note_budget")
     text = extract_text(chars, x_tolerance=3, y_tolerance=3, layout=False)
     lines = [" ".join(v.casefold().strip(" \t•").split()) for v in text.splitlines() if v.strip()]
+    note = r"(?:\(c\)|c[.)])" if listed else r"(?:\(c\)|c\.)"
     heads = [i for i, v in enumerate(lines) if re.fullmatch(
-        r"(?:note )?(?:\(c\)|c\.)[ :.-]+price per unit[.:]?", v)]
+        r"(?:note )?" + note + r"[ :.-]+price per unit[.:]?", v)]
     _check(len(heads) == 1, "unique_final_note_c")
     accepted = {attested.casefold(): "general", "cooking oil: peso per liter": "oil",
                 "egg: peso per piece": "egg", "eggs: peso per piece": "egg",
                 "salt and sugar: peso per kilogram": "salt/sugar"}
     found = set()
+    next_note = r"(?:\([a-z]\)|[a-z][.)])" if listed else r"(?:\([a-z]\)|[a-z]\.)"
     for v in lines[heads[0] + 1:]:
-        if re.match(r"^(?:note )?(?:\([a-z]\)|[a-z]\.)\s", v):
+        if re.match(r"^(?:note )?" + next_note + r"\s", v):
+            if listed:
+                _check(re.fullmatch(r"(?:note )?(?:\(d\)|d[.)])[ :.-]+covered markets?[:.]?", v),
+                       "unsupported_next_unit_note")
             break
         # Unknown or conflicting exceptions must not be silently ignored.
         if not v:
@@ -211,6 +264,19 @@ def _unit_note(page, attested):
         _check(kind is not None and kind not in found, "unambiguous_native_unit_rule")
         found.add(kind)
     _check("general" in found, "unambiguous_native_unit_rule")
+    if listed:
+        _check(found == {"general", "oil", "egg", "salt/sugar"}, "all_listed_unit_clauses")
+
+
+def _read_native_amount(content, row, unit, *, listed=False):
+    # Request the successor as a metadata sentinel. Never decode it: its very
+    # presence means the alleged final note page is not final.
+    selected = sorted({row["page"], unit["note_page"], unit["note_page"] + 1})
+    with pdfplumber.open(BytesIO(content), pages=selected) as pdf:
+        pages = {p.page_number: p for p in pdf.pages}
+        _check(set(pages) == {row["page"], unit["note_page"]}, "native_row_or_final_note_page")
+        _unit_note(pages[unit["note_page"]], unit["note_text"], listed=listed)
+        return _price(pages[row["page"]], row, listed=listed)
 
 
 def inspect_reviewed_ncr_cell(content, *, report_date, source_url, expected_source_sha256,
@@ -218,14 +284,7 @@ def inspect_reviewed_ncr_cell(content, *, report_date, source_url, expected_sour
     """Return one non-admitted observation, or raise; input is never persisted."""
     row, unit = _claims(content, report_date, source_url, expected_source_sha256,
                         review_bytes, expected_review_sha256)
-    # Request the successor as a metadata sentinel. Never decode it: its very
-    # presence means the alleged final note page is not final.
-    selected = sorted({row["page"], unit["note_page"], unit["note_page"] + 1})
-    with pdfplumber.open(BytesIO(content), pages=selected) as pdf:
-        pages = {p.page_number: p for p in pdf.pages}
-        _check(set(pages) == {row["page"], unit["note_page"]}, "native_row_or_final_note_page")
-        _unit_note(pages[unit["note_page"]], unit["note_text"])
-        value = _price(pages[row["page"]], row)
+    value = _read_native_amount(content, row, unit)
     return {"status": "source_observation_review_only", "source": row["source"],
             "prerequisite_sha256": expected_review_sha256,
             "row": {k: row[k] for k in ("page", "table", "row", "section_row", "section",
