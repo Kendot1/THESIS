@@ -106,14 +106,20 @@ def _require_new_destination(value):
     raise ValueError("Staging destination already exists; nothing was replaced")
 
 
-def _download_exact(requested, fetch):
+def _download_exact(requested, fetch, *, quarantine_only=False):
     """Transport and index selection only. A filename does not attest the PDF's contents."""
     index, listing_url = fetch(DA_PRICE_MONITORING_PAGE, listing=True)
     _official_url(listing_url, listing=True)
-    links = extract_daily_index_links(index.decode("utf-8"), requested, requested)
-    if len(links) != 1:
-        raise ValueError("The exact requested report was not listed; no older date was substituted")
-    listed_url = links[0]
+    html = index.decode("utf-8")
+    if quarantine_only:
+        from .quarantine_index import select_quarantine_index_link
+        listed_url = select_quarantine_index_link(html, requested)
+    else:
+        # Keep the strict collector's own source/date and printed report gates unchanged.
+        links = extract_daily_index_links(html, requested, requested)
+        if len(links) != 1:
+            raise ValueError("The exact requested report was not listed; no older date was substituted")
+        listed_url = links[0]
     path = _official_url(listed_url, listing=False).path
     if extract_date_from_url(path.rsplit("/", 1)[-1]) != requested:
         raise ValueError("The selected PDF filename does not give the exact requested date")
@@ -194,7 +200,8 @@ def _quarantine_target(destination):
 def quarantine(requested, destination, *, fetch=None):
     """Retain unreviewed original bytes without invoking PDF or price parsing or creating a staging receipt."""
     with _quarantine_target(destination) as (parent, filename):
-        index, listing_url, listed_url, pdf, downloaded_url = _download_exact(requested, _fetch if fetch is None else fetch)
+        index, listing_url, listed_url, pdf, downloaded_url = _download_exact(
+            requested, _fetch if fetch is None else fetch, quarantine_only=True)
         retrieved = datetime.now(timezone.utc).isoformat()
         if not pdf.startswith(b"%PDF-"):
             raise ValueError("Downloaded bytes do not have a PDF signature")
