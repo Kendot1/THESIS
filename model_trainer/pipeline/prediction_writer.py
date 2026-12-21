@@ -831,7 +831,6 @@ class PredictionWriter:
                                       if key != "p_metrics"}
                     try:
                         result = self.db.rpc("publish_forecast_run", legacy_payload).execute()
-                        break
                     except Exception as legacy_exc:
                         if "publish_forecast_run" in str(legacy_exc):
                             raise RuntimeError(

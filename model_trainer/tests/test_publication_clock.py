@@ -1,5 +1,6 @@
 """The live publisher must not turn a report date or a replay into its issue clock."""
 import io
+import json
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -129,6 +130,50 @@ class PublicationClockTests(unittest.TestCase):
                                  [started.isoformat()] * 2)
                 self.assertEqual("p_metrics" in calls[1].args[1],
                                  second_rpc == "publish_forecast_run_with_metrics")
+
+    def test_predict_cli_reports_metrics_only_if_the_successful_rpc_sent_them(self):
+        primary = "publish_forecast_run_with_metrics"
+        legacy = "publish_forecast_run"
+        missing = f"{primary} does not exist"
+        timeout = "57014 statement timeout"
+        for failures, final_rpc in (
+            ((), primary), ((timeout,), primary),
+            ((missing,), legacy), ((timeout, missing), legacy),
+        ):
+            with self.subTest(failures=failures):
+                rpc = self.writer.db.rpc
+                rpc.reset_mock()
+                rpc.return_value.execute.side_effect = [
+                    *(RuntimeError(msg) for msg in failures), SimpleNamespace(data=12)]
+                out = io.StringIO()
+                with (
+                    patch.object(PredictionWriter, "__init__",
+                                 lambda w: w.__dict__.update(self.writer.__dict__)),
+                    patch.object(sys, "argv", ["foodcast-trainer", "predict"]),
+                    patch("time.sleep"),
+                    redirect_stdout(out),
+                ):
+                    main()
+                result = json.loads(out.getvalue())
+                calls = rpc.call_args_list
+                self.assertEqual([call.args[0] for call in calls],
+                                 [primary] * len(failures) + [final_rpc])
+                payload = calls[-1].args[1]
+                self.assertEqual("p_metrics" in payload, final_rpc == primary)
+                self.assertIs(result["quality_metrics_published"], final_rpc == primary)
+                self.assertEqual(result["database_result"], 12)
+                if final_rpc == legacy:
+                    self.assertEqual(payload, {k: v for k, v in calls[-2].args[1].items()
+                                               if k != "p_metrics"})
+
+    def test_failed_legacy_publication_does_not_produce_a_success_report(self):
+        self.writer.db.rpc.return_value.execute.side_effect = [
+            RuntimeError("publish_forecast_run_with_metrics does not exist"),
+            RuntimeError("fixture legacy write failed"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "fixture legacy write failed"):
+            self.writer.run()
+        self.writer.sync_model_confidence_evaluations.assert_not_called()
 
     def test_midnight_during_forecasting_does_not_publish_yesterdays_vintage(self):
         self.now += timedelta(hours=23, minutes=59)
