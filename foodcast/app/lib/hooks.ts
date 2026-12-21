@@ -1,7 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
 import useSWR from "swr";
-import { fetchProducts, fetchNews, filterDisplayableProducts, isPriceImpactNews, Product, NewsArticle, DashboardProduct, ForecastStatus } from "./data";
+import { manilaToday } from "./rolling-periods";
+import { fetchProducts, fetchNews, isPriceImpactNews, Product, NewsArticle, DashboardProduct, ForecastStatus } from "./data";
 
 const LOCAL_CACHE_PREFIX = "foodcast_cache_";
 
@@ -22,37 +23,37 @@ function getSyncCache<T>(key: string): T | undefined {
   return undefined;
 }
 
-function displayableCache(cached: Product[] | undefined) {
-  return cached ? filterDisplayableProducts(cached) : undefined;
-}
-
 export function useProducts(fallbackData?: Product[]) {
-  return useSWR<Product[]>("supabase_products_v6_horizons", fetchProducts, {
+  return useSWR<Product[]>("supabase_products_v8_dated_v2", fetchProducts, {
     revalidateOnFocus: false,
     revalidateIfStale: false,
     // Static pages may still contain the previous API contract or stripped
     // chart arrays. Hydrate with the versioned full-product cache on mount.
     revalidateOnMount: true,
-    dedupingInterval: 5 * 60 * 1000, // 5 min dedup
-    // Server fallbacks come from fetchProducts (already filtered before heavy
-    // arrays are stripped). Raw browser caches must pass the same display rule.
-    fallbackData: fallbackData || displayableCache(getSyncCache<Product[]>("products")),
+    // The recheck can bypass the quote cache only when a publication is stale.
+    refreshInterval: 60_000,
+    refreshWhenHidden: false,
+    refreshWhenOffline: false,
+    dedupingInterval: 60_000,
+    // Only server-observed snapshots and the new versioned fetch cache may seed this hook.
+    fallbackData,
   });
 }
 
 async function fetchDashboardProducts(): Promise<DashboardProduct[]> {
-  const response = await fetch("/api/dashboard/products");
-  if (!response.ok) throw new Error("Failed to fetch dashboard products");
+  const response = await fetch("/api/v2/dashboard/products", { cache: "no-store", redirect: "error" });
+  if (!response.ok || response.headers.get("X-Foodcast-Publication-Contract") !== "dated-v2") {
+    throw new Error("Dated dashboard unavailable");
+  }
   return response.json();
 }
 
 export function useDashboardProducts(fallbackData: DashboardProduct[]) {
-  return useSWR<DashboardProduct[]>("dashboard_products_v2_live", fetchDashboardProducts, {
+  return useSWR<DashboardProduct[]>("dashboard_products_v4_dated_v2", fetchDashboardProducts, {
     // Never seed the full-product cache with summaries: detail pages need history.
     fallbackData,
-    // The homepage server snapshot is revalidated every minute. Use it on
-    // reload instead of making first paint wait for a second Edge round-trip.
-    revalidateOnMount: fallbackData.length === 0,
+    // ISR exposes recorded values only; admit a forecast from a separate fresh read.
+    revalidateOnMount: true,
     revalidateOnFocus: true,
     revalidateIfStale: fallbackData.length === 0,
     refreshInterval: 60 * 1000,
@@ -83,6 +84,31 @@ export function useClock(interval = 60_000) {
     const timer = window.setInterval(() => setNow(Date.now()), interval);
     return () => window.clearInterval(timer);
   }, [interval]);
+  return now;
+}
+
+/** A cached server/ISR render may show recorded prices, never a live forecast.
+ * Recheck at the actual Manila cutoff and when a suspended tab becomes visible. */
+export function usePublicationClock(): Date | null {
+  const [now, setNow] = useState<Date | null>(null);
+  useEffect(() => {
+    let timer: number;
+    const update = () => {
+      const current = new Date();
+      setNow(current);
+      const nextMidnight = Date.parse(manilaToday(current) + "T16:00:00Z");
+      window.clearTimeout(timer);
+      timer = window.setTimeout(update, Math.min(60_000, Math.max(1, nextMidnight - current.getTime())));
+    };
+    update();
+    window.addEventListener("focus", update);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", update);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, []);
   return now;
 }
 

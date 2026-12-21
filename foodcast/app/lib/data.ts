@@ -1,4 +1,5 @@
-import { rollingPeriods } from './rolling-periods.ts';
+import { manilaToday, rollingPeriods } from './rolling-periods.ts';
+import { forecastDisplay } from './forecast-display.ts';
 import { localNewsEnabled, isAbsCbnArticle } from './news-source.ts';
 
 export const DEFAULT_PRODUCT_IMAGE = "https://images.unsplash.com/photo-1610348725531-843dff563e2c?auto=format&fit=crop&q=80&w=800";
@@ -34,7 +35,7 @@ export interface Product {
   variant: string;
   origin: string;
   currentPrice: number;
-  predictedPrice: number;
+  predictedPrice: number | null;
   previousPrice: number;
   volume: string;
   unit: string;
@@ -50,6 +51,7 @@ export interface Product {
   forecastSource?: "model" | "trend_fallback";
   forecastOriginDate?: string;
   forecastModelRunId?: string;
+  forecastAvailability?: "current" | "stale" | "unavailable";
   lastActualDate?: string;
 }
 
@@ -504,58 +506,105 @@ export function formatNewsPublicationDate(
 export type DashboardProduct = Pick<Product,
   "id" | "name" | "category" | "image" | "variant" | "origin" |
   "currentPrice" | "predictedPrice" | "unit" | "forecastSource" | "lastActualDate"
+  | "forecastOriginDate" | "forecastModelRunId" | "forecastAvailability"
 > & { forecastDate: string | null };
 
-export function toDashboardProduct(product: Product): DashboardProduct {
-  const { id, name, category, image, variant, origin, currentPrice, unit, lastActualDate } = product;
-  const actualTime = Date.parse(`${lastActualDate}T00:00:00Z`);
-  const expectedDate = Number.isFinite(actualTime)
-    ? new Date(actualTime + 86_400_000).toISOString().split("T")[0] : null;
-  const nextDay = product.dailyForecast?.find(row => row.date === expectedDate
-    && Number.isFinite(row.predicted_price) && row.predicted_price > 0);
-  return { id, name, category, image, variant, origin, currentPrice, unit, lastActualDate,
-    predictedPrice: nextDay?.predicted_price ?? currentPrice,
-    forecastDate: nextDay?.date ?? null,
-    forecastSource: nextDay ? product.forecastSource : "trend_fallback" };
-}
+export type DashboardModelProduct = DashboardProduct & { forecastDate: string; predictedPrice: number; forecastOriginDate: string };
 
-// ─── Display rule: show only products with a saved model prediction ─────
-// Display filter only. Trend-fallback, persistence-only and empty-forecast
-// series are hidden from every page; metrics, DB rows and models are untouched.
 const isFinitePositive = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value > 0;
 
-/** True when the product carries a saved model forecast with at least one
- * finite positive daily predicted price dated after its forecast origin. */
+export function toDashboardProduct(product: Product, now = new Date()): DashboardProduct {
+  const { id, name, category, image, variant, origin, currentPrice, unit, lastActualDate } = product;
+  const view = forecastDisplay(product, "daily", now);
+  const point = view.points[0];
+  return { id, name, category, image, variant, origin, currentPrice, unit, lastActualDate,
+    predictedPrice: point?.predicted ?? null,
+    forecastDate: point?.date ?? null,
+    forecastAvailability: view.status === "pending" ? "unavailable" : view.status,
+    forecastOriginDate: view.issuedOrigin ?? undefined,
+    forecastModelRunId: view.issuedOrigin ? product.forecastModelRunId : undefined,
+    forecastSource: view.issuedOrigin ? "model" : "trend_fallback" };
+}
+
+/** Preserve known previously issued products for observations and replay. */
 export function hasModelPrediction(product: Partial<Product> | null | undefined): boolean {
   if (!product || product.forecastSource !== "model") return false;
+  if (product.forecastAvailability === "stale" || product.forecastAvailability === "current") {
+    return Boolean(product.forecastModelRunId?.trim() && forecastTargetDate(product.forecastOriginDate, "daily"));
+  }
+  // Old API/cache rows may still navigate to recorded product detail, but never
+  // authorize displaying a numeric model forecast in forecastDisplay.
+  if (product.forecastAvailability) return false;
   const origin = product.forecastOriginDate || product.lastActualDate;
   if (!origin || !/^\d{4}-\d{2}-\d{2}$/.test(origin)) return false;
-  const daily = Array.isArray(product.dailyForecast) && product.dailyForecast.some(row =>
-    typeof row?.date === "string" && row.date > origin && isFinitePositive(row.predicted_price));
-  if (daily) return true;
-  return Array.isArray(product.forecastData) && product.forecastData.some(point =>
-    (point?.horizon == null || point.horizon === "daily")
-    && typeof point.date === "string" && point.date > origin && isFinitePositive(point.predicted));
+  return Boolean(product.dailyForecast?.some(row => typeof row.date === "string" && row.date > origin && isFinitePositive(row.predicted_price))
+    || product.forecastData?.some(point => (point.horizon == null || point.horizon === "daily")
+      && typeof point.date === "string" && point.date > origin && isFinitePositive(point.predicted)));
 }
 
-/** Dashboard summaries have no forecast arrays; use their dated next-day model price. */
-export function hasDashboardModelPrediction(product: Partial<DashboardProduct> | null | undefined): boolean {
-  return Boolean(product) && product!.forecastSource === "model"
-    && typeof product!.name === "string" && product!.name.trim().length > 0
-    && typeof product!.lastActualDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(product!.lastActualDate)
-    && isFinitePositive(product!.currentPrice)
-    && isFinitePositive(product!.predictedPrice);
+function hasDashboardRecord(product: Partial<DashboardProduct> | null | undefined): product is DashboardProduct {
+  return Boolean(product && typeof product.id === "string" && product.id.trim()
+    && typeof product.name === "string" && product.name.trim()
+    && forecastTargetDate(product.lastActualDate, "daily") && isFinitePositive(product.currentPrice));
 }
 
-/** Shared filter for full product payloads (apply before stripping forecast arrays). */
+/** A summary value is a model forecast only with an explicit still-current publication and target. */
+export function hasDashboardModelPrediction(product: Partial<DashboardProduct> | null | undefined, now: Date | null = new Date()): product is DashboardModelProduct {
+  if (!now || !hasDashboardRecord(product) || product.forecastSource !== "model"
+    || product.forecastAvailability !== "current" || !product.forecastModelRunId?.trim()
+    || product.forecastOriginDate !== manilaToday(now) || !product.lastActualDate
+    || product.lastActualDate > product.forecastOriginDate) return false;
+  return isFinitePositive(product.predictedPrice) && product.forecastDate === forecastTargetDate(product.forecastOriginDate, "daily");
+}
+
 export function filterDisplayableProducts<T extends Partial<Product>>(products: T[] | null | undefined): T[] {
   return Array.isArray(products) ? products.filter(hasModelPrediction) : [];
 }
 
-/** Shared filter for dashboard summary payloads. */
 export function filterDisplayableDashboardProducts<T extends Partial<DashboardProduct>>(products: T[] | null | undefined): T[] {
-  return Array.isArray(products) ? products.filter(hasDashboardModelPrediction) : [];
+  // Keep the model catalogue navigation for valid stale publications. No
+  // mutable quote is admitted until hasDashboardModelPrediction verifies it.
+  return Array.isArray(products) ? products.filter(product => hasDashboardRecord(product)
+    && product.forecastSource === "model" && product.forecastModelRunId?.trim()
+    && forecastTargetDate(product.forecastOriginDate, "daily") !== null
+    && (product.forecastAvailability === "current" || product.forecastAvailability === "stale")) : [];
+}
+
+function expireDashboardSummary(products: DashboardProduct[], now: Date): DashboardProduct[] {
+  const today = manilaToday(now);
+  return products.map(product => {
+    if (hasDashboardModelPrediction(product, now)) return product;
+    const expired = product.forecastAvailability === "stale"
+      || (Boolean(product.forecastOriginDate) && product.forecastOriginDate! < today);
+    return { ...product, forecastAvailability: expired ? "stale" : "unavailable",
+      forecastDate: null, predictedPrice: null };
+  });
+}
+
+/** ISR may reuse a snapshot across midnight. Do not serialize forecast numbers
+ * into its server response; a current hydrated read supplies them separately. */
+export function observedProductSnapshot(product: Product): Product {
+  return { ...product, predictedPrice: null, dailyForecast: [], sentiment: "Neutral",
+    forecastData: product.forecastData.filter(point => point.actual != null).map(point => ({ ...point, predicted: null })) };
+}
+
+export function observedDashboardSnapshot(product: DashboardProduct): DashboardProduct {
+  return { ...product, predictedPrice: null, forecastDate: null };
+}
+
+function hasCurrentProductIssue(product: Product, today: string): boolean {
+  return Boolean(product.forecastAvailability === "current" && product.forecastSource === "model"
+    && product.forecastModelRunId?.trim() && product.forecastOriginDate === today
+    && product.lastActualDate && product.lastActualDate <= today);
+}
+
+function retainOnlyCurrentProductPrices(product: Product, now: Date): Product {
+  const today = manilaToday(now);
+  if (hasCurrentProductIssue(product, today)) return product;
+  const expired = product.forecastAvailability === "stale"
+    || (product.forecastAvailability === "current" && Boolean(product.forecastOriginDate) && product.forecastOriginDate! < today);
+  return { ...observedProductSnapshot(product), forecastAvailability: expired ? "stale" : "unavailable" };
 }
 
 // ─── Supabase Edge Function Base URL ───────────────────────
@@ -563,12 +612,20 @@ export function filterDisplayableDashboardProducts<T extends Partial<DashboardPr
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL!;
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
 const EDGE_FN_BASE = `${SUPABASE_URL}/functions/v1/foodcast`;
+const DATED_CONTRACT = "dated-v2";
+const DATED_HEADER = "x-foodcast-publication-contract";
 
 const memoryCache: Record<string, { data: any; expiry: number }> = {};
 const pendingRequests = new Map<string, Promise<unknown>>();
+const productPublicationAttempts = new Map<string, number>();
+const PRODUCT_PUBLICATION_RECHECK_MS = 60_000;
+
+function isDatedProductsPath(path: string): boolean {
+  return path.startsWith("products?publication_day=");
+}
 
 // Invalidate payloads cached before weekly/monthly rows were published.
-const CACHE_VERSION = "v9_preserved_forecast_vintage";
+const CACHE_VERSION = "v11_versioned_dated_publication";
 const LOCAL_CACHE_PREFIX = `foodcast_cache_${CACHE_VERSION}_`;
 const CACHE_TTL = 1000 * 60 * 60; // 1 hour persistent cache
 
@@ -585,7 +642,7 @@ function getServerBuiltin<T = any>(moduleName: string): T {
 
 // Server-side raw HTTP request that bypasses Next.js's patched fetch()
 // This avoids the "items over 2MB can not be cached" warning entirely.
-async function nativeServerFetch(url: string, headers: Record<string, string>, timeoutMs = 15_000, redirects = 0, deadlineAt = Date.now() + timeoutMs): Promise<any> {
+async function nativeServerFetch(url: string, headers: Record<string, string>, timeoutMs = 15_000, redirects = 0, deadlineAt = Date.now() + timeoutMs, requireDatedContract = false): Promise<any> {
   const https = getServerBuiltin('https');
   const http = getServerBuiltin('http');
 
@@ -596,7 +653,7 @@ async function nativeServerFetch(url: string, headers: Record<string, string>, t
         res.resume();
         try {
           const next = new URL(res.headers.location, url);
-          if (redirects >= 5 || next.origin !== new URL(url).origin) {
+          if (requireDatedContract || redirects >= 5 || next.origin !== new URL(url).origin) {
             reject(new Error('Upstream redirect rejected'));
           } else {
             nativeServerFetch(next.href, headers, timeoutMs, redirects + 1, deadlineAt).then(resolve).catch(reject);
@@ -604,6 +661,13 @@ async function nativeServerFetch(url: string, headers: Record<string, string>, t
         } catch {
           reject(new Error('Invalid upstream redirect'));
         }
+        return;
+      }
+
+      if (requireDatedContract && (!(res.statusCode >= 200 && res.statusCode < 300)
+        || res.headers[DATED_HEADER] !== DATED_CONTRACT)) {
+        res.resume();
+        reject(new Error("Dated publication provider unavailable"));
         return;
       }
 
@@ -675,31 +739,44 @@ async function fetchFromNetwork<T>(path: string, retries = 3, bypassCache = fals
     "Authorization": `Bearer ${SUPABASE_ANON_KEY}`,
     "Content-Type": "application/json",
   };
-  const url = `${EDGE_FN_BASE}/${path}`;
+  const endpoint = path.split("?", 1)[0];
+  const dated = endpoint === "products" || endpoint === "dashboard-products";
+  const url = `${EDGE_FN_BASE}${dated ? "-v2" : ""}/${path}`;
 
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
+      // An actual cold fetch already checked the provider; do not immediately
+      // duplicate it just because no new publication exists yet.
+      if (isDatedProductsPath(path)) productPublicationAttempts.set(path, Date.now());
       let data: T;
 
       if (isServer) {
         // Use native Node.js HTTP — bypasses Next.js fetch cache entirely (no 2MB limit)
-        data = await nativeServerFetch(url, requestHeaders, timeoutMs);
+        data = await nativeServerFetch(url, requestHeaders, timeoutMs, 0, Date.now() + timeoutMs, dated);
       } else {
         // Client-side: use normal fetch with timeout
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-          const res = await fetch(url, { headers: requestHeaders, cache: 'no-store', signal: controller.signal });
+          const res = await fetch(url, { headers: requestHeaders, cache: 'no-store', signal: controller.signal,
+            ...(dated ? { redirect: 'error' as const } : {}) });
           if (!res.ok) {
             const err = await res.json().catch(() => ({ error: res.statusText }));
             throw new Error(err.error || `Edge function error: ${res.status}`);
           }
+          if (dated && res.headers.get(DATED_HEADER) !== DATED_CONTRACT) throw new Error("Dated publication provider unavailable");
           data = await res.json();
         } finally {
           clearTimeout(timer);
         }
       }
       
+      // A response from a misrouted or older deployment is not an empty forecast.
+      if (dated && (!Array.isArray(data) || !data.every(row => row &&
+        ["current", "stale", "unavailable"].includes(row.forecastAvailability)))) {
+        throw new Error("Invalid dated publication response");
+      }
+
       // Write to file cache (server only)
       if (!bypassCache && isServer && fs && cacheFilePath) {
         try {
@@ -764,7 +841,7 @@ async function edgeFetch<T>(path: string): Promise<T> {
           memoryCache[path] = { data: parsed.data, expiry: parsed.expiry };
           
           // Trigger a background revalidation if data is older than 5 minutes
-          if (now > parsed.expiry - CACHE_TTL + (5 * 60 * 1000)) {
+          if (!isDatedProductsPath(path) && now > parsed.expiry - CACHE_TTL + (5 * 60 * 1000)) {
              fetchFromNetwork(path).catch(console.error);
           }
           
@@ -790,10 +867,32 @@ async function edgeFetch<T>(path: string): Promise<T> {
 // ─── Data Fetching (calls Supabase Edge Function) ──────────
 
 export async function fetchProducts(): Promise<Product[]> {
-  // A failed refresh must not replace existing rows with an empty list. SWR
-  // retains its previous data on rejection; ISR retains the last good page.
-  return filterDisplayableProducts(await edgeFetch<Product[]>("products"))
-    .map(product => ({ ...product, confidence_pct: null }));
+  // Dated observed data remains usable offline; neither an hour-old cache
+  // nor an expired issue date grants permission to display a live quote.
+  const requestDay = manilaToday(new Date());
+  const path = `products?publication_day=${requestDay}`;
+  let products = filterDisplayableProducts(await edgeFetch<Product[]>(path));
+
+  if (!products.length || products.some(product => !hasCurrentProductIssue(product, requestDay))) {
+    const key = path + "#publication-refresh";
+    let refresh = pendingRequests.get(key) as Promise<Product[]> | undefined;
+    const attemptedAt = productPublicationAttempts.get(path);
+    if (!refresh && (attemptedAt == null || Date.now() - attemptedAt >= PRODUCT_PUBLICATION_RECHECK_MS)) {
+      refresh = fetchFromNetwork<Product[]>(path, 1, true).then(rows => {
+        if (!Array.isArray(rows)) throw new Error("Invalid product publication response");
+        memoryCache[path] = { data: rows, expiry: Date.now() + CACHE_TTL };
+        return rows;
+      }).finally(() => pendingRequests.delete(key));
+      pendingRequests.set(key, refresh);
+    }
+    if (refresh) {
+      try { products = filterDisplayableProducts(await refresh); }
+      catch { /* Keep recorded data and archive navigation during an offline refresh. */ }
+    }
+  }
+
+  const now = new Date();
+  return products.map(product => ({ ...retainOnlyCurrentProductPrices(product, now), confidence_pct: null }));
 }
 
 export async function fetchProductPriceHistory(product: Pick<Product, "name" | "variant" | "origin" | "category" | "unit">): Promise<ForecastDataPoint[]> {
@@ -811,25 +910,27 @@ export async function fetchProductPriceHistory(product: Pick<Product, "name" | "
 // the page's ISR payload or the one-hour browser cache.
 export async function fetchLiveProducts(): Promise<Product[]> {
   return filterDisplayableProducts(await fetchFromNetwork<Product[]>("products", 3, true))
-    .map(product => ({ ...product, confidence_pct: null }));
+    .map(product => ({ ...retainOnlyCurrentProductPrices(product, new Date()), confidence_pct: null }));
 }
 
 export async function fetchDashboardProducts(): Promise<DashboardProduct[]> {
   const cached = memoryCache["dashboard-products"];
-  if (cached && cached.expiry > Date.now()) return cached.data;
+  if (cached && cached.expiry > Date.now()) return expireDashboardSummary(cached.data, new Date());
   // A failed summary must not trigger a second, much heavier history request
   // against the same unavailable database or masquerade as a successful [].
   let pending = pendingRequests.get("dashboard-products");
   if (!pending) {
     pending = (async () => {
-      const data = await fetchFromNetwork<unknown>("dashboard-products", 1, false, 20_000);
+      // A dated quote must not come from the shared hour-long filesystem or
+      // browser cache. This summary owns its bounded minute cache below.
+      const data = await fetchFromNetwork<unknown>("dashboard-products", 1, true, 20_000);
       if (!Array.isArray(data) || !data.every(product =>
         product && Object.hasOwn(product, "forecastDate"))) {
         throw new Error("Invalid dashboard summary response");
       }
       const products = filterDisplayableDashboardProducts(data as DashboardProduct[]);
       memoryCache["dashboard-products"] = { data: products, expiry: Date.now() + 60_000 };
-      return products;
+      return expireDashboardSummary(products, new Date());
     })().finally(() => pendingRequests.delete("dashboard-products"));
     pendingRequests.set("dashboard-products", pending);
   }

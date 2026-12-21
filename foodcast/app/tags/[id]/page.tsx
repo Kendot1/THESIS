@@ -59,7 +59,8 @@ export default async function TagPage({ params }: { params: Promise<{ id: string
         origin: p.origin,
         image: p.image,
         currentPrice: p.currentPrice,
-        predictedPrice: p.predictedPrice,
+        // A cached news-tag page carries recorded prices only.
+        predictedPrice: null,
       });
     });
 

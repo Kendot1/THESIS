@@ -1,4 +1,4 @@
-import { fetchProducts } from "../../lib/data";
+import { fetchProducts, observedProductSnapshot } from "../../lib/data";
 import { decryptId } from "../../../lib/idCipher";
 import Product from "../../client/Product";
 
@@ -24,7 +24,7 @@ export default async function Page({
   const targetProduct = products.find(p => p.id === productId);
   const targetName = targetProduct?.name;
 
-  const optimizedProducts = products.map(p => {
+  const optimizedProducts = products.map(observedProductSnapshot).map(p => {
     if (p.id === productId || p.name === targetName) return p;
     return { ...p, forecastData: [], dailyForecast: [] };
   });

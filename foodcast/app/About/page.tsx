@@ -1,15 +1,10 @@
 import About from "../client/About";
-import { fetchDashboardProducts, fetchForecastStatus } from "../lib/data";
-import { withModelCapability } from "../lib/model-quality";
-import capabilitySnapshot from "../lib/model-quality.json";
+import { fetchAboutCounts } from "../lib/about-counts.server";
 
-export const revalidate = 60;
+// Avoid a cached server response or a build-time request to the provider.
+export const dynamic = "force-dynamic";
 
 export default async function AboutPage() {
-  const [products, rawForecastStatus] = await Promise.all([
-    fetchDashboardProducts().catch(() => []),
-    fetchForecastStatus().catch(() => null),
-  ]);
-  const forecastStatus = withModelCapability(rawForecastStatus, capabilitySnapshot);
-  return <About initialProducts={products} initialForecastStatus={forecastStatus} />;
+  const { catalogProductCount, forecastRowCount } = await fetchAboutCounts();
+  return <About catalogProductCount={catalogProductCount} forecastRowCount={forecastRowCount} />;
 }

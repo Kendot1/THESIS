@@ -1,4 +1,4 @@
-import { fetchProducts } from "../lib/data";
+import { fetchProducts, observedProductSnapshot } from "../lib/data";
 import MarketData from "../client/MarketData";
 
 export const revalidate = 3600; // ISR revalidation (1 hour)
@@ -11,7 +11,7 @@ export default async function MarketDataPage() {
 
   // Strip heavy forecast arrays to reduce HTML payload (MarketData doesn't show charts)
   const optimizedProducts = products.map((p) => {
-    return { ...p, forecastData: [], dailyForecast: [] };
+    return { ...observedProductSnapshot(p), forecastData: [] };
   });
 
   return <MarketData initialProducts={optimizedProducts} />;

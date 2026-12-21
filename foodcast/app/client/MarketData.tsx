@@ -13,15 +13,30 @@ import ScrollReveal from "../components/ScrollReveal";
 import { Product } from "../lib/data";
 import { useLanguage } from "../lib/i18n/LanguageContext";
 import { encryptId } from "../../lib/idCipher";
-import { useProducts } from "../lib/hooks";
+import { useProducts, usePublicationClock } from "../lib/hooks";
+import { forecastDisplay } from "../lib/forecast-display";
 import { matchesBilingualQuery } from "../lib/bilingual-search";
 
 type SortKey = "name" | "category" | "origin" | "currentPrice" | "predictedPrice" | "change" | "volume";
 type SortDir = "asc" | "desc";
 
+function forecastPercent(product: Pick<Product, "predictedPrice" | "currentPrice">): number | null {
+  return product.predictedPrice != null && product.currentPrice > 0
+    ? (product.predictedPrice - product.currentPrice) / product.currentPrice * 100 : null;
+}
+
+function sortDated(a: number | null, b: number | null, direction: SortDir): number {
+  if (a == null || b == null) return a == null && b == null ? 0 : a == null ? 1 : -1;
+  return direction === "asc" ? a - b : b - a;
+}
+
 export default function MarketData({ initialProducts }: { initialProducts?: Product[] }) {
   const { t, isTransitioning } = useLanguage();
-  const { data: products = [], isLoading } = useProducts(initialProducts);
+  const { data: sourceProducts = [], isLoading } = useProducts(initialProducts);
+  const publicationClock = usePublicationClock();
+  const products = useMemo(() => sourceProducts.map(product => ({
+    ...product, predictedPrice: forecastDisplay(product, "daily", publicationClock).points[0]?.predicted ?? null,
+  })), [sourceProducts, publicationClock]);
 
   const [query, setQuery] = useState("");
   const categories = useMemo(() => ["All", ...Array.from(new Set(
@@ -162,16 +177,19 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
 
     let groupedArray = Object.values(groups).map(g => {
       const currentPrices = g.variants.map((v: any) => v.currentPrice);
-      const predictedPrices = g.variants.map((v: any) => v.predictedPrice);
-
-      const avgChange = (g.variants.reduce((acc: number, v: any) => acc + ((v.predictedPrice - v.currentPrice) / v.currentPrice) * 100, 0) / g.variants.length);
+      const predictedPrices = g.variants.map((v: Product) => v.predictedPrice)
+        .filter((price: number | null): price is number => price != null);
+      const groupComplete = predictedPrices.length === g.variants.length;
+      const changes = g.variants.map(forecastPercent).filter((value: number | null): value is number => value != null);
+      const avgChange = groupComplete && changes.length === g.variants.length
+        ? changes.reduce((sum: number, value: number) => sum + value, 0) / changes.length : null;
 
       return {
         ...g,
         currentPriceMin: Math.min(...currentPrices),
         currentPriceMax: Math.max(...currentPrices),
-        predictedPriceMin: Math.min(...predictedPrices),
-        predictedPriceMax: Math.max(...predictedPrices),
+        predictedPriceMin: groupComplete ? Math.min(...predictedPrices) : null,
+        predictedPriceMax: groupComplete ? Math.max(...predictedPrices) : null,
         avgChange,
       };
     });
@@ -192,11 +210,9 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
           comp = a.currentPriceMin - b.currentPriceMin;
           break;
         case "predictedPrice":
-          comp = a.predictedPriceMin - b.predictedPriceMin;
-          break;
+          return sortDated(a.predictedPriceMin, b.predictedPriceMin, sortDir);
         case "change":
-          comp = a.avgChange - b.avgChange;
-          break;
+          return sortDated(a.avgChange, b.avgChange, sortDir);
         case "volume":
           comp = (a.unit || "").localeCompare(b.unit || "");
           break;
@@ -221,13 +237,9 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
             comp = a.currentPrice - b.currentPrice;
             break;
           case "predictedPrice":
-            comp = a.predictedPrice - b.predictedPrice;
-            break;
+            return sortDated(a.predictedPrice, b.predictedPrice, sortDir);
           case "change":
-            const aChange = (a.predictedPrice - a.currentPrice) / a.currentPrice;
-            const bChange = (b.predictedPrice - b.currentPrice) / b.currentPrice;
-            comp = aChange - bChange;
-            break;
+            return sortDated(forecastPercent(a), forecastPercent(b), sortDir);
           case "volume":
             comp = (a.unit || "").localeCompare(b.unit || "");
             break;
@@ -603,11 +615,11 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                       ? `₱${g.currentPriceMin.toFixed(2)}`
                       : `₱${g.currentPriceMin.toFixed(2)} - ₱${g.currentPriceMax.toFixed(2)}`;
 
-                    const predictedPriceStr = g.predictedPriceMin === g.predictedPriceMax
+                    const predictedPriceStr = g.predictedPriceMin == null || g.predictedPriceMax == null ? "N/A" : g.predictedPriceMin === g.predictedPriceMax
                       ? `₱${g.predictedPriceMin.toFixed(2)}`
                       : `₱${g.predictedPriceMin.toFixed(2)} - ₱${g.predictedPriceMax.toFixed(2)}`;
 
-                    const isUp = g.avgChange >= 0;
+                    const isUp = g.avgChange != null && g.avgChange >= 0;
 
                     return (
                       <React.Fragment key={g.groupKey}>
@@ -672,20 +684,19 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                           </td>
                           <td className="px-2 lg:px-4 py-3 text-center">
                             <div
-                              className={`inline-flex items-center gap-1 text-[11px] font-black px-3 py-1 rounded-full transition-all duration-300 ${isUp
+                              className={`inline-flex items-center gap-1 text-[11px] font-black px-3 py-1 rounded-full transition-all duration-300 ${g.avgChange == null ? "text-gray-500" : isUp
                                 ? "text-price-up bg-price-up/10 group-hover:bg-price-up/20"
                                 : "text-price-down bg-price-down/10 group-hover:bg-price-down/20"
                                 }`}
                             >
-                              {isUp ? "▲" : "▼"}{" "}
-                              {Math.abs(g.avgChange).toFixed(1)}%
+                              {g.avgChange == null ? "N/A" : `${isUp ? "▲" : "▼"} ${Math.abs(g.avgChange).toFixed(1)}%`}
                             </div>
                           </td>
                         </tr>
 
                         {isExpanded && hasVariants && g.variants.map((v: any) => {
-                          const vChange = ((v.predictedPrice - v.currentPrice) / v.currentPrice) * 100;
-                          const vIsUp = vChange >= 0;
+                          const vChange = forecastPercent(v);
+                          const vIsUp = vChange != null && vChange >= 0;
                           return (
                             <tr
                               key={v.id}
@@ -717,13 +728,13 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                                 </span>
                               </td>
                               <td className="px-2 lg:px-4 py-3 text-center">
-                                <span className={`text-sm font-bold tabular-nums ${vIsUp ? "text-price-up" : "text-price-down"}`}>
-                                  ₱{v.predictedPrice.toFixed(2)}
+                                <span className={`text-sm font-bold tabular-nums ${vChange == null ? "text-gray-500" : vIsUp ? "text-price-up" : "text-price-down"}`}>
+                                  {v.predictedPrice != null ? `₱${v.predictedPrice.toFixed(2)}` : "N/A"}
                                 </span>
                               </td>
                               <td className="px-2 lg:px-4 py-3 text-center">
-                                <div className={`inline-flex items-center gap-1 text-[11px] font-bold px-3 py-1 rounded-full ${vIsUp ? "text-price-up" : "text-price-down"}`}>
-                                  {vIsUp ? "▲" : "▼"} {Math.abs(vChange).toFixed(1)}%
+                                <div className={`inline-flex items-center gap-1 text-[11px] font-bold px-3 py-1 rounded-full ${vChange == null ? "text-gray-500" : vIsUp ? "text-price-up" : "text-price-down"}`}>
+                                  {vChange == null ? "N/A" : `${vIsUp ? "▲" : "▼"} ${Math.abs(vChange).toFixed(1)}%`}
                                 </div>
                               </td>
                             </tr>
@@ -746,11 +757,11 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                   ? `₱${g.currentPriceMin.toFixed(2)}`
                   : `₱${g.currentPriceMin.toFixed(2)} - ₱${g.currentPriceMax.toFixed(2)}`;
 
-                const predictedPriceStr = g.predictedPriceMin === g.predictedPriceMax
+                const predictedPriceStr = g.predictedPriceMin == null || g.predictedPriceMax == null ? "N/A" : g.predictedPriceMin === g.predictedPriceMax
                   ? `₱${g.predictedPriceMin.toFixed(2)}`
                   : `₱${g.predictedPriceMin.toFixed(2)} - ₱${g.predictedPriceMax.toFixed(2)}`;
 
-                const isUp = g.avgChange >= 0;
+                const isUp = g.avgChange != null && g.avgChange >= 0;
 
                 return (
                   <React.Fragment key={g.groupKey}>
@@ -785,12 +796,12 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                           </div>
                         </div>
                         <div
-                          className={`inline-flex items-center gap-1 text-[11px] font-black px-3 py-1 rounded-full ${isUp
+                          className={`inline-flex items-center gap-1 text-[11px] font-black px-3 py-1 rounded-full ${g.avgChange == null ? "text-gray-500" : isUp
                             ? "text-price-up bg-price-up/10"
                             : "text-price-down bg-price-down/10"
                             }`}
                         >
-                          {isUp ? "▲" : "▼"} {Math.abs(g.avgChange).toFixed(1)}%
+                          {g.avgChange == null ? "N/A" : `${isUp ? "▲" : "▼"} ${Math.abs(g.avgChange).toFixed(1)}%`}
                         </div>
                       </div>
                       <div className="grid grid-cols-2 gap-4">
@@ -806,7 +817,7 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                           <div className="text-[9px] text-gray-400 uppercase tracking-widest font-black mb-1">
                             {t("predicted")}
                           </div>
-                          <div className={`text-sm font-black tabular-nums ${isUp ? "text-price-up" : "text-price-down"}`}>
+                          <div className={`text-sm font-black tabular-nums ${g.avgChange == null ? "text-gray-500" : isUp ? "text-price-up" : "text-price-down"}`}>
                             {predictedPriceStr}
                           </div>
                         </div>
@@ -814,8 +825,8 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                     </div>
 
                     {isExpanded && hasVariants && g.variants.map((v: any) => {
-                      const vChange = ((v.predictedPrice - v.currentPrice) / v.currentPrice) * 100;
-                      const vIsUp = vChange >= 0;
+                      const vChange = forecastPercent(v);
+                      const vIsUp = vChange != null && vChange >= 0;
                       return (
                         <div
                           key={v.id}
@@ -827,8 +838,8 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                             <span className="font-medium text-sm text-gray-700">
                               {v.variant && v.variant !== "Standard" ? v.variant : t(v.name)}
                             </span>
-                            <div className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${vIsUp ? "text-price-up bg-price-up/10" : "text-price-down bg-price-down/10"}`}>
-                              {vIsUp ? "▲" : "▼"} {Math.abs(vChange).toFixed(1)}%
+                            <div className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${vChange == null ? "text-gray-500" : vIsUp ? "text-price-up bg-price-up/10" : "text-price-down bg-price-down/10"}`}>
+                              {vChange == null ? "N/A" : `${vIsUp ? "▲" : "▼"} ${Math.abs(vChange).toFixed(1)}%`}
                             </div>
                           </div>
                           <div className="flex items-center gap-6">
@@ -836,7 +847,7 @@ export default function MarketData({ initialProducts }: { initialProducts?: Prod
                               <div className="text-sm font-medium text-gray-600 tabular-nums">₱{v.currentPrice.toFixed(2)}</div>
                             </div>
                             <div>
-                              <div className={`text-sm font-bold tabular-nums ${vIsUp ? "text-price-up" : "text-price-down"}`}>₱{v.predictedPrice.toFixed(2)}</div>
+                              <div className={`text-sm font-bold tabular-nums ${vChange == null ? "text-gray-500" : vIsUp ? "text-price-up" : "text-price-down"}`}>{v.predictedPrice != null ? `₱${v.predictedPrice.toFixed(2)}` : "N/A"}</div>
                             </div>
                           </div>
                         </div>

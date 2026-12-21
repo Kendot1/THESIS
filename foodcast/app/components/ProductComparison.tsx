@@ -13,6 +13,8 @@ import {
   YAxis,
 } from "recharts";
 import { fetchLiveProducts, type Product } from "../lib/data";
+import { forecastDisplay } from "../lib/forecast-display";
+import { usePublicationClock } from "../lib/hooks";
 
 interface ProductComparisonProps {
   products: Product[];
@@ -32,11 +34,12 @@ function productLabel(product: Product) {
 }
 
 function percentChange(product: Product) {
-  if (!product.currentPrice) return 0;
+  if (!product.currentPrice || product.predictedPrice == null) return null;
   return ((product.predictedPrice - product.currentPrice) / product.currentPrice) * 100;
 }
 
-function formatCurrency(value: number) {
+function formatCurrency(value: number | null) {
+  if (value == null) return "Not available";
   return `₱${value.toLocaleString("en-PH", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
@@ -51,9 +54,11 @@ export default function ProductComparison({ products, open, onClose }: ProductCo
   const [refreshError, setRefreshError] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
+  const publicationClock = usePublicationClock();
   const usableProducts = useMemo(
-    () => liveProducts.filter((product) => product.unit && Number.isFinite(product.currentPrice)),
-    [liveProducts],
+    () => liveProducts.filter((product) => product.unit && Number.isFinite(product.currentPrice))
+      .map(product => ({ ...product, predictedPrice: forecastDisplay(product, "daily", publicationClock).points[0]?.predicted ?? null })),
+    [liveProducts, publicationClock],
   );
   const first = usableProducts.find((product) => product.id === firstId);
   const second = usableProducts.find((product) => product.id === secondId);
@@ -116,11 +121,9 @@ export default function ProductComparison({ products, open, onClose }: ProductCo
       };
     });
 
-    rows.push({
-      period: "Forecast",
-      first: first.predictedPrice,
-      second: second.predictedPrice,
-    });
+    if (first.predictedPrice != null || second.predictedPrice != null) {
+      rows.push({ period: "Saved forecast", first: first.predictedPrice ?? undefined, second: second.predictedPrice ?? undefined });
+    }
     return rows;
   }, [first, second]);
 
@@ -128,9 +131,10 @@ export default function ProductComparison({ products, open, onClose }: ProductCo
 
   const sameUnit = first && second ? first.unit === second.unit : true;
   const currentDifference = first && second ? Math.abs(first.currentPrice - second.currentPrice) : 0;
-  const forecastDifference = first && second ? Math.abs(first.predictedPrice - second.predictedPrice) : 0;
-  const firstChange = first ? percentChange(first) : 0;
-  const secondChange = second ? percentChange(second) : 0;
+  const forecastDifference = first?.predictedPrice != null && second?.predictedPrice != null
+    ? Math.abs(first.predictedPrice - second.predictedPrice) : null;
+  const firstChange = first ? percentChange(first) : null;
+  const secondChange = second ? percentChange(second) : null;
 
   return (
     <div className="fixed inset-0 z-[200] flex items-end justify-center bg-black/45 p-0 backdrop-blur-sm sm:items-center sm:p-6" role="presentation" onMouseDown={onClose}>
@@ -206,7 +210,7 @@ export default function ProductComparison({ products, open, onClose }: ProductCo
               <div className="grid gap-3 sm:grid-cols-2">
                 {[first, second].map((product, index) => {
                   const change = percentChange(product);
-                  const rising = change >= 0;
+                  const rising = change != null && change >= 0;
                   return (
                     <article key={product.id} className="rounded-2xl border border-gray-100 bg-gray-50/70 p-3 sm:p-3.5">
                       <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -230,7 +234,7 @@ export default function ProductComparison({ products, open, onClose }: ProductCo
                       <div className="flex items-center justify-between gap-3 pt-0.5">
                         <div className="flex items-center gap-4">
                           <div>
-                            <p className="text-[9px] font-bold uppercase tracking-widest text-gray-400">Current</p>
+                            <p className="text-[9px] font-bold uppercase tracking-widest text-gray-400">Latest recorded</p>
                             <p className="text-base sm:text-lg font-black text-gray-900">{formatCurrency(product.currentPrice)}</p>
                           </div>
                           <div>
@@ -238,10 +242,10 @@ export default function ProductComparison({ products, open, onClose }: ProductCo
                             <p className="text-base sm:text-lg font-black" style={{ color: COLORS[index] }}>{formatCurrency(product.predictedPrice)}</p>
                           </div>
                         </div>
-                        <div className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-black shrink-0 ${rising ? "bg-price-up/10 text-price-up" : "bg-price-down/10 text-price-down"}`}>
+                        {change != null && <div className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-black shrink-0 ${rising ? "bg-price-up/10 text-price-up" : "bg-price-down/10 text-price-down"}`}>
                           {rising ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
                           {rising ? "+" : ""}{change.toFixed(1)}%
-                        </div>
+                        </div>}
                       </div>
                     </article>
                   );
@@ -284,7 +288,7 @@ export default function ProductComparison({ products, open, onClose }: ProductCo
                 </div>
                 <div className="rounded-xl bg-gray-50/80 border border-gray-100/60 p-2 sm:p-2.5">
                   <p className="text-[9px] font-bold uppercase tracking-widest text-gray-400">Stronger price movement</p>
-                  <p className="mt-1 text-xs sm:text-sm font-black text-gray-900">{Math.abs(firstChange) >= Math.abs(secondChange) ? first.name : second.name}</p>
+                  <p className="mt-1 text-xs sm:text-sm font-black text-gray-900">{firstChange == null || secondChange == null ? "Not available" : Math.abs(firstChange) >= Math.abs(secondChange) ? first.name : second.name}</p>
                 </div>
               </div>
             </>

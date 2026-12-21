@@ -19,6 +19,7 @@ import {
 import { useLanguage } from "../lib/i18n/LanguageContext";
 import { type ForecastDataPoint, type ForecastHorizon } from "../lib/data";
 import { marketAnalysisForecasts } from "../lib/market-analysis";
+import { backtestLookup, readBacktestPoints, type BacktestPoint, type BacktestProduct } from "../lib/forecast-backtest";
 
 type DataPoint = ForecastDataPoint;
 
@@ -31,6 +32,8 @@ interface ForecastChartProps {
   period?: string;
   forecastOriginDate: string | undefined;
   forecastContract?: "rolling" | "calendar_research";
+  backtestProduct?: BacktestProduct;
+  onBacktestActiveChange?: (active: boolean) => void;
 }
 
 function getSeriesValue(value: unknown): number | undefined {
@@ -153,9 +156,12 @@ const ForecastChart = ({
   period = "Daily",
   forecastOriginDate,
   forecastContract = "rolling",
+  backtestProduct,
+  onBacktestActiveChange,
 }: ForecastChartProps) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
+  const archivedPointsRef = useRef<Record<string, BacktestPoint>>({});
   const tooltipConfidenceRef = useRef<Record<string, { score: number | null; level: string }>>({});
   const historicalRangesRef = useRef<Record<string, string>>({});
   const forecastRangesRef = useRef<Record<string, string>>({});
@@ -167,6 +173,33 @@ const ForecastChart = ({
   const predictedMarkersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const { t } = useLanguage();
   const [zoomRange, setZoomRange] = useState<"30d" | "60d" | "all">("60d");
+  const [selectedArchive, setSelectedArchive] = useState<string | null>(null);
+  const [archiveResult, setArchiveResult] = useState<{ url: string; points: BacktestPoint[]; failed?: boolean } | null>(null);
+  const lookup = backtestProduct && period.toLowerCase() === "daily" && forecastContract === "rolling"
+    ? backtestLookup(backtestProduct) : null;
+  const archiveUrl = lookup?.url;
+  const archiveIdentity = lookup?.identity;
+  const backtestActive = !!archiveUrl && selectedArchive === archiveUrl;
+  const currentArchive = backtestActive && archiveResult?.url === archiveUrl ? archiveResult : null;
+
+  useEffect(() => {
+    onBacktestActiveChange?.(backtestActive);
+  }, [backtestActive, onBacktestActiveChange]);
+
+  useEffect(() => {
+    if (!backtestActive || !archiveUrl || !archiveIdentity) return;
+    const controller = new AbortController();
+    fetch(archiveUrl, { cache: "no-store", signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Archive unavailable");
+        const points = readBacktestPoints(await response.json(), archiveIdentity);
+        if (!controller.signal.aborted) setArchiveResult({ url: archiveUrl, points });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setArchiveResult({ url: archiveUrl, points: [], failed: true });
+      });
+    return () => controller.abort();
+  }, [backtestActive, archiveUrl, archiveIdentity]);
   // Keep a ref to t so the chart creation effect doesn't need t as a dependency
   const tRef = useRef(t);
   useEffect(() => {
@@ -195,6 +228,14 @@ const ForecastChart = ({
 
   // Build series data
   const { actualData, predictedData, forecastPoints } = useMemo(() => {
+    if (backtestActive) {
+      const pairs = currentArchive?.points ?? [];
+      return {
+        actualData: pairs.map(point => ({ time: point.targetDate as Time, value: point.actual, periodStart: undefined })),
+        predictedData: pairs.map(point => ({ time: point.targetDate as Time, value: point.predicted })),
+        forecastPoints: [],
+      };
+    }
     const selected = period.toLowerCase() as ForecastHorizon;
     const selectedForecasts = marketAnalysisForecasts(
       { forecastData: data, forecastOriginDate, forecastSource: "model" },
@@ -228,10 +269,10 @@ const ForecastChart = ({
       : rawPredictions;
 
     return { actualData: actuals, predictedData: connectedPredictions, forecastPoints: selectedForecasts };
-  }, [data, period, forecastOriginDate, forecastContract]);
+  }, [data, period, forecastOriginDate, forecastContract, backtestActive, currentArchive]);
 
-  const forecastColor = "#10B981"; // Emerald green line for predicted price
-  const forecastFill = "rgba(16, 185, 129, 0.10)";
+  const forecastColor = backtestActive ? "#4338CA" : "#10B981";
+  const forecastFill = backtestActive ? "transparent" : "rgba(16, 185, 129, 0.10)";
 
   // Create chart
   useEffect(() => {
@@ -292,8 +333,11 @@ const ForecastChart = ({
     // Actual prices use a solid black line (the price that really exists)
     const actualSeries = chart.addSeries(AreaSeries, {
       lineColor: "#000000",
-      topColor: "rgba(0, 0, 0, 0.08)",
-      bottomColor: "rgba(0, 0, 0, 0.00)",
+      topColor: backtestActive ? "transparent" : "rgba(0, 0, 0, 0.08)",
+      bottomColor: "transparent",
+      lineVisible: !backtestActive,
+      pointMarkersVisible: backtestActive,
+      pointMarkersRadius: 5,
       lineWidth: 2,
       priceFormat: { type: "custom", formatter: (p: number) => `₱${p.toFixed(2)}` },
       crosshairMarkerRadius: 5,
@@ -307,7 +351,10 @@ const ForecastChart = ({
     const predictedSeries = chart.addSeries(AreaSeries, {
       lineColor: forecastColor,
       topColor: forecastFill,
-      bottomColor: "rgba(16, 185, 129, 0.00)",
+      bottomColor: "transparent",
+      lineVisible: !backtestActive,
+      pointMarkersVisible: backtestActive,
+      pointMarkersRadius: 3,
       lineWidth: 2,
       lineStyle: LineStyle.Solid,
       priceFormat: { type: "custom", formatter: (p: number) => `₱${p.toFixed(2)}` },
@@ -350,10 +397,14 @@ const ForecastChart = ({
 
       if (actualValue !== undefined || predictedValue !== undefined) {
         tooltip.style.display = "block";
-        const dateStr = param.time as string;
+        const dateStr = typeof param.time === "string" ? param.time
+          : (typeof param.time === "number"
+            ? new Date(param.time * 1000)
+            : new Date(Date.UTC(param.time.year, param.time.month - 1, param.time.day))).toISOString().slice(0, 10);
         const formatDate = (date: string) => new Date(`${date}T00:00:00Z`).toLocaleDateString("en-US", {
           month: "long", day: "numeric", year: "numeric", timeZone: "UTC",
         });
+        const archivedPoint = backtestActive ? archivedPointsRef.current[dateStr] : undefined;
         const isDaily = period.toLowerCase() === "daily";
         const periodStart = !isDaily
           ? (predictedValue !== undefined ? forecastRangesRef.current[dateStr] : historicalRangesRef.current[dateStr])
@@ -378,12 +429,12 @@ const ForecastChart = ({
           rowsHtml += `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:3px">
             <span style="display:flex;align-items:center;gap:6px">
               <span style="width:8px;height:8px;border-radius:50%;background:${forecastColor};display:inline-block"></span>
-              <b>${tRef.current("predictedPrice")}:</b>
+              <b>${tRef.current(backtestActive ? "archivedBacktestPrediction" : "predictedPrice")}:</b>
             </span>
             <strong style="color:${forecastColor};font-family:monospace">₱${predictedValue!.toFixed(2)}</strong>
           </div>`;
         }
-        if (hasActual && hasPredicted) {
+        if (!backtestActive && hasActual && hasPredicted) {
           const delta = predictedValue! - actualValue;
           const deltaPct = actualValue > 0 ? ((delta / actualValue) * 100).toFixed(1) : "0.0";
           const sign = delta >= 0 ? "+" : "";
@@ -395,7 +446,7 @@ const ForecastChart = ({
           </div>`;
         }
 
-        const confidence = tooltipConfidenceRef.current[dateStr];
+        const confidence = backtestActive ? undefined : tooltipConfidenceRef.current[dateStr];
         const confidenceLabels: Record<string, string> = {
           "Very High": "confidenceVeryHigh", High: "confidenceHigh", Moderate: "confidenceModerate",
           Low: "confidenceLow", "Very Low": "confidenceVeryLow",
@@ -406,7 +457,11 @@ const ForecastChart = ({
         const confidenceRow = confidence?.score != null && predictedValue !== undefined
           ? `<div style="margin-top:4px"><b>${tRef.current("confidence")}:</b> ${confidenceText}</div>`
           : "";
-        tooltip.innerHTML = `<div style="font-size:10px;font-weight:700;color:#9CA3AF;margin-bottom:4px">${formattedDate}</div>${rowsHtml}${confidenceRow}`;
+        const archiveDetails = archivedPoint
+          ? `<div style="margin-top:4px">${tRef.current("backtestAsOf")}: ${formatDate(archivedPoint.asOf)}</div>
+             <div>${tRef.current("backtestLatestInput")}: ${formatDate(archivedPoint.latestFeatureDate)}</div>`
+          : "";
+        tooltip.innerHTML = `<div style="font-size:10px;font-weight:700;color:#9CA3AF;margin-bottom:4px">${formattedDate}</div>${rowsHtml}${confidenceRow}${archiveDetails}`;
 
         // Position tooltip
         let left = param.point.x + 15;
@@ -450,7 +505,7 @@ const ForecastChart = ({
       predictedSeriesRef.current = null;
       predictedMarkersRef.current = null;
     };
-  }, [showGrid, height, forecastColor, forecastFill]);
+  }, [showGrid, height, forecastColor, forecastFill, backtestActive, period]);
 
   // Each view fits its own observed cadence plus the unchanged forecast targets.
   const applyRelevantRange = useCallback((rangeOverride?: "30d" | "60d" | "all") => {
@@ -476,7 +531,7 @@ const ForecastChart = ({
     if (allTimes.length === 0) return;
 
     const last = allTimes[allTimes.length - 1] as Time;
-    const activeRange = rangeOverride ?? zoomRange;
+    const activeRange = rangeOverride ?? (backtestActive ? "all" : zoomRange);
 
     if (activeRange === "all") {
       const first = allTimes[0] as Time;
@@ -503,7 +558,7 @@ const ForecastChart = ({
     } catch {
       chartRef.current.timeScale().fitContent();
     }
-  }, [actualData, predictedData, period, zoomRange]);
+  }, [actualData, predictedData, period, zoomRange, backtestActive]);
 
   const handleRangeChange = (range: "30d" | "60d" | "all") => {
     setZoomRange(range);
@@ -514,6 +569,7 @@ const ForecastChart = ({
   useEffect(() => {
     if (!actualSeriesRef.current || !predictedSeriesRef.current) return;
 
+    archivedPointsRef.current = Object.fromEntries((currentArchive?.points ?? []).map(point => [point.targetDate, point]));
     historicalRangesRef.current = Object.fromEntries(actualData
       .filter(point => point.periodStart)
       .map(point => [String(point.time), point.periodStart!]));
@@ -524,7 +580,7 @@ const ForecastChart = ({
       predictedPriceLineRef.current = null;
     }
     const latestActualTime = actualData[actualData.length - 1]?.time;
-    predictedMarkersRef.current?.setMarkers(predictedData
+    predictedMarkersRef.current?.setMarkers(backtestActive ? [] : predictedData
       .map(point => ({
         time: point.time,
         position: "atPriceMiddle" as const,
@@ -538,17 +594,43 @@ const ForecastChart = ({
       || String(point.time) > String(latestActual.time));
     // The right price-axis label badge from Image 2 is removed per user instruction.
     priceLabelsPrimitiveRef.current?.setLabels({
-      actualPrice: latestActual?.value ?? null,
-      predictedPrice: nextPrediction?.value ?? null,
+      actualPrice: backtestActive ? null : latestActual?.value ?? null,
+      predictedPrice: backtestActive ? null : nextPrediction?.value ?? null,
       actualLabel: t("actualPrice"),
       predictedLabel: t("predictedPrice"),
       predictedColor: forecastColor,
     });
     applyRelevantRange();
-  }, [actualData, predictedData, forecastColor, period, applyRelevantRange, t]);
+  }, [actualData, predictedData, forecastColor, period, applyRelevantRange, t, backtestActive, currentArchive]);
 
   return (
     <div>
+      {archiveUrl && (
+        <div role="group" aria-label={t("forecastView")} className="flex flex-wrap items-center gap-2">
+          <button type="button" aria-pressed={!backtestActive} onClick={() => setSelectedArchive(null)}
+            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${!backtestActive ? "border-primary-600 text-primary-800" : "border-gray-200 text-gray-700"}`}>
+            {t("currentForecastView")}
+          </button>
+          <button type="button" aria-pressed={backtestActive}
+            onClick={() => {
+              if (backtestActive) return;
+              setArchiveResult(null);
+              setSelectedArchive(archiveUrl);
+            }}
+            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${backtestActive ? "border-indigo-700 text-indigo-800" : "border-gray-200 text-gray-700"}`}>
+            {t("archivedBacktestView")}
+          </button>
+        </div>
+      )}
+      {backtestActive && (
+        <>
+          <p className="mt-2 max-w-xl text-xs leading-relaxed text-gray-600">{t("backtestArchiveDescription")}</p>
+          <p role="status" className="mt-1 text-xs text-gray-700">
+            {!currentArchive ? t("backtestArchiveLoading") : currentArchive.failed ? t("backtestArchiveError")
+              : currentArchive.points.length === 0 ? t("backtestArchiveUnavailable") : null}
+          </p>
+        </>
+      )}
 
       <div className="relative">
         <div
@@ -560,6 +642,7 @@ const ForecastChart = ({
         <div
           ref={containerRef}
           data-testid="rendered-chart-series"
+          data-chart-view={backtestActive ? "archive" : "current"}
           data-predicted-values={JSON.stringify(predictedData)}
           data-actual-count={actualData.length}
           data-actual-values={JSON.stringify(actualData)}
@@ -570,18 +653,20 @@ const ForecastChart = ({
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3 mt-3 -mb-1 ml-2">
         {showLegend && (
-          <div className="flex items-center gap-6">
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
             <div className="flex items-center gap-2">
-              <div className="h-0 w-4 border-t-[3px] border-black" />
+              <div className={backtestActive ? "h-2 w-2 rounded-full bg-black" : "h-0 w-4 border-t-[3px] border-black"} />
               <span className="text-xs font-semibold text-gray-900">{t("actualPrice")}</span>
             </div>
             <div className="flex items-center gap-2">
-              <div className="h-0 w-4 border-t-[3px] border-[#10B981]" />
-              <span className="text-xs font-semibold text-emerald-700">{t("predictedPrice")}</span>
+              <div className={backtestActive ? "h-2 w-2 rounded-full bg-indigo-700" : "h-0 w-4 border-t-[3px] border-[#10B981]"} />
+              <span className={`text-xs font-semibold ${backtestActive ? "text-indigo-800" : "text-emerald-700"}`}>
+                {t(backtestActive ? "archivedBacktestPrediction" : "predictedPrice")}
+              </span>
             </div>
           </div>
         )}
-        <div className="flex items-center gap-1.5 bg-gray-100/80 p-1 rounded-xl border border-gray-200/60 ml-auto">
+        {!backtestActive && <div className="flex items-center gap-1.5 bg-gray-100/80 p-1 rounded-xl border border-gray-200/60 ml-auto">
           <button
             type="button"
             onClick={() => handleRangeChange("30d")}
@@ -615,9 +700,9 @@ const ForecastChart = ({
           >
             All History
           </button>
-        </div>
+        </div>}
       </div>
-      {predictedData.length === 0 && <p className="mt-1 ml-2 text-xs text-gray-500">{t("forecastPeriodUnavailable")}</p>}
+      {!backtestActive && predictedData.length === 0 && <p className="mt-1 ml-2 text-xs text-gray-500">{t("forecastPeriodUnavailable")}</p>}
     </div>
   );
 };

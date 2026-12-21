@@ -23,32 +23,25 @@ import Image from "next/image";
 import WaveDivider from "../components/WaveDivider";
 import ScrollReveal from "../components/ScrollReveal";
 import { useLanguage } from "../lib/i18n/LanguageContext";
-import { type DashboardProduct, type ForecastStatus } from "../lib/data";
 import { useHistoricalAccuracy } from "../lib/use-historical-accuracy";
-import { useDashboardProducts, useForecastStatus } from "../lib/hooks";
 
 
 
 export default function AboutPage({
-  initialProducts,
-  initialForecastStatus,
+  catalogProductCount,
+  forecastRowCount,
 }: {
-  initialProducts: DashboardProduct[];
-  initialForecastStatus: ForecastStatus | null;
+  catalogProductCount: number | null;
+  forecastRowCount: number | null;
 }) {
   const { t, language, isTransitioning } = useLanguage();
-  const { data: products = [], error: productsError, isLoading: productsLoading } = useDashboardProducts(initialProducts);
-  const { data: forecastStatus } = useForecastStatus(initialForecastStatus);
   const numberFormat = new Intl.NumberFormat(language === "tl" ? "fil-PH" : "en-PH");
   const accuracy = useHistoricalAccuracy();
-  const forecastRows = forecastStatus?.rowCount;
 
   const stats = [
     {
-      value: products.length > 0 || (!productsLoading && !productsError)
-        ? numberFormat.format(products.length)
-        : "—",
-      label: t("productsTracked"),
+      value: catalogProductCount === null ? "—" : numberFormat.format(catalogProductCount),
+      label: t("productsInCatalog"),
       icon: <BarChart3 className="w-5 h-5" />,
     },
     {
@@ -57,9 +50,7 @@ export default function AboutPage({
       icon: <Target className="w-5 h-5" />,
     },
     {
-      value: typeof forecastRows === "number" && Number.isFinite(forecastRows)
-        ? numberFormat.format(forecastRows)
-        : "—",
+      value: forecastRowCount === null ? "—" : numberFormat.format(forecastRowCount),
       label: t("forecastPoints"),
       icon: <Database className="w-5 h-5" />,
     },
