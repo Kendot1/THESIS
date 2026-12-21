@@ -4,7 +4,7 @@ The caller supplies already-authorized price and independently reviewed evidence
 in memory. This module does not fetch, fit, infer, or issue a forecast.
 """
 
-from collections import Counter
+from collections import Counter, defaultdict
 import csv
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
@@ -16,7 +16,10 @@ import pandas as pd
 
 from .frozen_holdout import PHILIPPINE_TIME, calendar_date, csv_rows, error_metrics
 from .prospective_horizons_v3 import CLOSED_HOLDOUT_START, STEPS, TARGET_DEFINITION, target_bounds
-from .verified_price_inputs import IDENTITY, RAW_FIELDS, REVIEW_FIELDS, UNIT_POLICY
+from .verified_price_inputs import (
+    IDENTITY, RAW_FIELDS, REVIEW_FIELDS, UNIT_POLICY, _identity as _review_identity,
+    _missing_unit, _observed_candidate, _review_metadata_ok, _time, _unit,
+)
 
 KEY_FIELDS = (
     "series", "origin", "forecast_horizon", "forecast_step",
@@ -80,13 +83,10 @@ def _price(value):
     return number
 
 
-def _select_scope(frame, stems, history_start, through, reserve):
-    positions = []
-    canonical_days = []
-    reasons = Counter()
-    # Only inspect calendar dates first. Never pass a holdout price to the preprocessor.
-    scope = frame[["report_date", *IDENTITY]]
-    for i, (value, *stem) in enumerate(scope.itertuples(index=False, name=None)):
+def _select_scope(frame, declared, history_start, through, reserve, *, raw=False):
+    positions, canonical_days, reasons = [], [], Counter()
+    stems = {k[:-1] for k in declared}
+    for i, (value, *parts) in enumerate(frame[["report_date", *SERIES_FIELDS]].itertuples(index=False, name=None)):
         try:
             day = _day(value)
         except (TypeError, ValueError, OverflowError):
@@ -98,9 +98,12 @@ def _select_scope(frame, stems, history_start, through, reserve):
             reasons["after_development_ceiling"] += 1
         elif day < history_start:
             reasons["before_authorized_history"] += 1
-        elif not all(isinstance(part, str) for part in stem) or tuple(stem) not in stems:
-            reasons["outside_declared_identity"] += 1
         else:
+            stem, unit = tuple(parts[:-1]), parts[-1]
+            if (not all(isinstance(v, str) for v in stem) or stem not in stems
+                    or (*stem, _unit(unit)) not in declared and not (raw and _missing_unit(unit))):
+                reasons["outside_declared_identity"] += 1
+                continue
             positions.append(i)
             canonical_days.append(day.isoformat())
     out = frame.iloc[positions].copy()
@@ -108,7 +111,96 @@ def _select_scope(frame, stems, history_start, through, reserve):
     return out, dict(sorted(reasons.items()))
 
 
-def _prepared(preprocessor, raw, reviews, cutoff, through, declared):
+def _date_from_dpi_filename(name):
+    stamp = re.search(r"([A-Za-z]+)-(\d{1,2})-(\d{4})", name)
+    if stamp:
+        try:
+            return datetime.strptime(" ".join(stamp.groups()), "%B %d %Y")
+        except ValueError:
+            pass
+    return pd.NaT
+
+
+def _mapping_claims(reviews, declared, beginning, through, reserve):
+    """Read non-price mapping claims only, never a competing series' value."""
+    indices = []
+    relevant_refs = set()
+    stems = {key[:-1] for key in declared}
+    for i, raw_day in enumerate(reviews["report_date"]):
+        try:
+            day = _day(raw_day)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not beginning <= day <= through or day >= reserve:
+            continue  # No other field, even evidence, beyond authorized dates.
+        stem = tuple(reviews[k].iat[i] for k in IDENTITY)
+        if not all(isinstance(v, str) for v in stem):
+            continue
+        ref = tuple(str(reviews[k].iat[i]) for k in ("pdf_sha256", "pdf_page", "pdf_cell"))
+        indices.append((i, day, stem in stems, ref))
+        if (*stem, _unit(reviews["unit"].iat[i])) in declared:
+            relevant_refs.add(ref)
+
+    fields = tuple(k for k in REVIEW_FIELDS if k != "price_index") + tuple(
+        k for k in ("is_observed", "is_imputed", "observation_kind") if k in reviews)
+    claims = []
+    for i, day, matching_stem, ref in indices:
+        if not matching_stem and ref not in relevant_refs:
+            continue
+        row = {k: reviews[k].iat[i] for k in fields}
+        stem, unit = _review_identity(row), _unit(row["unit"])
+        try:
+            captured, reviewed = _time(row["captured_at"]), _time(row["reviewed_at"])
+            pdf_day = _day(row["pdf_report_date"])
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if (stem is not None and unit is not None and _unit(row["source_unit"]) == unit
+                and _observed_candidate(row)
+                and _review_metadata_ok(row, day, pdf_day, captured, reviewed, _date_from_dpi_filename)):
+            claims.append((day, reviewed, (*stem, unit), ref, row["source_pdf"]))
+    return claims
+
+
+def _scoped_mappings(raw, reviews, claims, declared, cutoff, through):
+    by_cell, by_stem = defaultdict(set), defaultdict(list)
+    declared_stems = {key[:-1] for key in declared}
+    for day, reviewed, key, ref, url in claims:
+        if day <= through and reviewed < cutoff:
+            ident = (day.isoformat(), *key)
+            by_cell[ref].add(ident)
+            if key[:-1] in declared_stems:
+                by_stem[ident[:-1]].append((ident, url))
+    blocked = {ident for hits in by_cell.values() if len(hits) > 1 for ident in hits if ident[1:] in declared}
+
+    def exact(day, pieces):
+        return (day, *pieces[:-1], _unit(pieces[-1]))
+
+    audit = {}
+    if blocked:
+        keep = [exact(day, parts) not in blocked for day, *parts in
+                reviews[["report_date", *SERIES_FIELDS]].itertuples(index=False, name=None)]
+        reviews = reviews.loc[keep]
+        audit["conflicting_source_cell_identity_days_withheld"] = len(blocked)
+    keep, unresolved = [], 0
+    for day, url, *parts in raw[["report_date", "source_pdf", *SERIES_FIELDS]].itertuples(index=False, name=None):
+        ident = exact(day, parts)
+        if ident[-1] is not None:
+            keep.append(ident not in blocked)
+            continue
+        # Never infer the missing raw unit from which series the caller chose.
+        # Exactly one eligible same-stem/day receipt, for this URL and an
+        # authorized, unambiguous complete identity, may resolve it downstream.
+        hits = by_stem.get(ident[:-1], ())
+        known = (len(hits) == 1 and isinstance(url, str) and hits[0][1] == url
+                 and hits[0][0][1:] in declared and hits[0][0] not in blocked)
+        keep.append(known)
+        unresolved += int(not known)
+    if unresolved:
+        audit["unresolved_raw_unit_scope_rows_withheld"] = unresolved
+    return raw.loc[keep], reviews, audit
+
+
+def _prepared(preprocessor, raw, reviews, cutoff, through, declared, mapping_claims):
     if raw.empty or reviews.empty:
         return None, {"status": "no_reviewed_source_rows_for_cutoff"}
     day = through.isoformat()
@@ -116,10 +208,13 @@ def _prepared(preprocessor, raw, reviews, cutoff, through, declared):
     reviews = reviews.loc[reviews.report_date.le(day)]
     if raw.empty or reviews.empty:
         return None, {"status": "no_reviewed_source_rows_for_cutoff"}
+    raw, reviews, scope_audit = _scoped_mappings(raw, reviews, mapping_claims, declared, cutoff, through)
+    if raw.empty or reviews.empty:
+        return None, {"status": "mapping_unresolved_at_cutoff", **scope_audit}
     try:
         panel, audit = preprocessor.prepare_verified_prospective(raw, reviews, cutoff.isoformat())
     except ValueError:
-        return None, {"status": "verified_preparation_blocked_at_cutoff"}
+        return None, {"status": "verified_preparation_blocked_at_cutoff", **scope_audit}
     if audit.get("unit_identity_policy") != UNIT_POLICY or audit.get("status") != "prepared_verified_inputs_for_review":
         raise ValueError("Only the reviewed prospective preprocessor is supported")
     mask = [k in declared for k in panel[list(SERIES_FIELDS)].itertuples(index=False, name=None)]
@@ -132,7 +227,7 @@ def _prepared(preprocessor, raw, reviews, cutoff, through, declared):
     if any(_day(d) > through for d in panel.report_date):
         raise ValueError("Prepared panel crossed the declared source date ceiling")
     return panel, {
-        "status": "reviewed_inputs_prepared",
+        "status": "reviewed_inputs_prepared", **scope_audit,
         "observed_rows": int(flags.sum()),
         "working_panel_rows": len(panel),
         "raw_rejections": audit["raw_rejections"],
@@ -289,14 +384,14 @@ def prepare_development_snapshot(
         ):
             raise ValueError("Origin is outside scope, duplicated, or not at its own Manila cutoff")
         cutoffs[origin.isoformat()] = cutoff
-    stems = {key[:-1] for key in declared}
-    raw, raw_skips = _select_scope(raw, stems, beginning, limit, reserve)
-    reviews, review_skips = _select_scope(reviewed_cells, stems, beginning, limit, reserve)
+    mapping_claims = _mapping_claims(reviewed_cells, declared, beginning, limit, reserve)
+    raw, raw_skips = _select_scope(raw, declared, beginning, limit, reserve, raw=True)
+    reviews, review_skips = _select_scope(reviewed_cells, declared, beginning, limit, reserve)
 
     origin_panels, origin_receipts, anchors = {}, {}, {}
     for origin, cutoff in sorted(cutoffs.items()):
         day = calendar_date(origin)
-        panel, audit = _prepared(preprocessor, raw, reviews, cutoff, day, declared)
+        panel, audit = _prepared(preprocessor, raw, reviews, cutoff, day, declared, mapping_claims)
         latest_review = max((_instant(value) for value in
                              panel.loc[panel.is_observed, "unit_evidence_reviewed_at_utc"]), default=None) \
             if panel is not None else None
@@ -313,7 +408,7 @@ def prepare_development_snapshot(
         anchors[origin] = latest
     # Closed calendar periods only. Do not prepare labels on the label cutoff day.
     label_through = min(limit, label_day - timedelta(days=1))
-    labels_panel, labels_receipt = _prepared(preprocessor, raw, reviews, label_time, label_through, declared)
+    labels_panel, labels_receipt = _prepared(preprocessor, raw, reviews, label_time, label_through, declared, mapping_claims)
     if include_label_panel_sha256:
         labels_receipt = {
             **labels_receipt,

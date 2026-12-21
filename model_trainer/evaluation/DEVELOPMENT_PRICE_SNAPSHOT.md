@@ -48,6 +48,31 @@ of the feature cutoffs, must not extend beyond the start of the reserved
 period, and closes only report days strictly before its Manila calendar
 day. Review timing remains separately enforced for those labels.
 
+A narrow series declaration must not hide a conflicting source-to-series mapping.
+Within the supplied, authorized development evidence, the snapshot compares
+physical cell references (PDF digest, page and cell) to **all five** canonical
+identity fields, including the registered physical unit. If eligible reviews
+assign the same cell to conflicting identities or report days, each affected
+declared identity loses that day when both reviews are available, whether the
+rival series was declared or not. This check reads mapping metadata, not prices;
+a missing rival amount cannot resolve a contradiction. Unrelated cells and
+dates stay available.
+
+An explicitly unrequested unit is excluded before its price is processed.
+A raw row with a genuinely missing unit may advance only when one eligible
+same-stem, same-day receipt matches its exact source URL and unambiguously
+supports a declared unit. The verified preprocessor then checks its value and
+provenance. The declaration itself cannot break a tie between kilograms and
+pieces, even when their physical cells are different. The cutoff audit reports
+affected identity/days and unresolved raw-unit rows when nonzero.
+
+A nonempty `mapping_ref` is a reference to independently checked evidence.
+It does not prove that a source-native label was mapped to the correct five
+model fields (category, product, variant, origin and physical unit). An offline
+source-cell receipt is not that crosswalk. If the crosswalk or its timing cannot
+be established, do not submit that observation. This collision check cannot
+detect rival claims absent from the authorized evidence supplied.
+
 ## Terms of comparison
 
 - Target geometry is the tracked V3 "daily7_fullweek4_fullmonth1":

@@ -163,6 +163,18 @@ def _observed_candidate(row):
             or str(row["observation_kind"]).casefold() in {"observed", "actual"})
 
 
+def _review_metadata_ok(row, day, pdf_day, captured, reviewed, source_date):
+    """Validate the non-price evidence fields identically in both no-fit checks."""
+    return (
+        reviewed >= captured and captured.tz_convert("Asia/Manila").date() >= day
+        and str(row["market"]) == "NCR" and str(row["statistic"]) == "ncr_prevailing_retail"
+        and _source_day(row["source_pdf"], source_date) == day and pdf_day == day
+        and HASH.fullmatch(str(row["pdf_sha256"])) is not None
+        and re.fullmatch(r"[1-9][0-9]{0,2}", str(row["pdf_page"])) is not None
+        and _text(row["pdf_cell"]) and _text(row["mapping_ref"])
+    )
+
+
 def _index_review(evidence, cutoff, cutoff_day, source_date):
     accepted = defaultdict(list)
     mapped_cells = defaultdict(set)
@@ -179,22 +191,17 @@ def _index_review(evidence, cutoff, cutoff_day, source_date):
             continue
         key = _identity(row)
         unit = _unit(row["unit"])
-        amount = _price(row["price_index"])
-        if (
-            key is None or unit is None or _unit(row["source_unit"]) != unit
-            or amount is None or not _observed_candidate(row)
-        ):
+        if key is None or unit is None or _unit(row["source_unit"]) != unit or not _observed_candidate(row):
             rejected["invalid_reviewed_observation_or_unit"] += 1
             continue
-        if (
-            reviewed < captured or captured.tz_convert("Asia/Manila").date() < day
-            or str(row["market"]) != "NCR" or str(row["statistic"]) != "ncr_prevailing_retail"
-            or _source_day(row["source_pdf"], source_date) != day or pdf_day != day
-            or not HASH.fullmatch(str(row["pdf_sha256"]))
-            or not re.fullmatch(r"[1-9][0-9]{0,2}", str(row["pdf_page"]))
-            or not _text(row["pdf_cell"]) or not _text(row["mapping_ref"])
-        ):
+        if not _review_metadata_ok(row, day, pdf_day, captured, reviewed, source_date):
             rejected["unverified_review_metadata"] += 1
+            continue
+        # A mismatched denominator or invalid evidence is not permission to
+        # inspect a numeric value, even if the declared unit happens to match.
+        amount = _price(row["price_index"])
+        if amount is None:
+            rejected["invalid_reviewed_observation_or_unit"] += 1
             continue
         # A URL alias can point to the same reviewed PDF bytes and physical cell.
         # Keep exact raw/review URL matching in _select_rows, not in the reuse key.

@@ -154,6 +154,156 @@ class DevelopmentPriceSnapshotTests(unittest.TestCase):
         self.assertEqual({row["series"] for row in both["targets"]}, {SERIES, SECOND_SERIES})
         self.assertEqual(both["eligible_keys"], 24)
 
+    def test_declared_scope_cannot_hide_a_competing_same_pdf_cell_identity(self):
+        row, receipt = fake_day(ORIGIN)
+        for field, other in (("product_category", "Other group"), ("product_name", "Other crop"),
+                             ("product_variant", "Frozen"), ("origin", "Imported"), ("unit", "piece")):
+            rival = {**receipt, field: other}
+            if field == "unit":
+                rival["source_unit"] = other
+            self.raw, self.review = [row], [receipt, rival]
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "No eligible reviewed price observations"):
+                    self.implementation.prepare_verified_prospective(
+                        pd.DataFrame(self.raw), pd.DataFrame(self.review), CUTOFF)
+                panels, report = self.run_adapter()
+                self.assertNotIn(ORIGIN, panels)
+                self.assertIsNone(report["targets"][0]["anchor"])
+                self.assertEqual(1, report["origins"][ORIGIN]["conflicting_source_cell_identity_days_withheld"])
+
+    def test_scope_collision_quarantines_the_whole_identity_day_not_an_unrelated_series(self):
+        _, receipt = fake_day(ORIGIN)
+        clean_alternative = {**receipt, "pdf_cell": "table2:other physical cell"}
+        alias = receipt["source_pdf"].replace("www.da.gov.ph", "da.gov.ph")
+        tempting = {**receipt, "origin": "Imported", "source_pdf": alias}
+        self.review += [clean_alternative, tempting]
+        base, other = fake_day(ORIGIN, SECOND_SERIES)
+        self.raw.append(base)
+        self.review.append(other)
+        panels, report = self.run_adapter(declared_series=[SERIES, SECOND_SERIES])
+        anchors = {r["series"]: r["anchor_report_date"] for r in report["targets"]}
+        self.assertEqual(anchors, {SERIES: "2026-01-29", SECOND_SERIES: ORIGIN})
+        self.assertEqual(1, report["origins"][ORIGIN]["conflicting_source_cell_identity_days_withheld"])
+        self.assertEqual(set(panels[ORIGIN].origin), {"Local"})
+        self.assertIs(report["training_authorized"], False)
+
+    def test_late_or_invalid_mapping_cannot_rewrite_an_earlier_anchor(self):
+        _, receipt = fake_day(ORIGIN)
+        for changes in ({"reviewed_at": CUTOFF}, {"reviewed_at": "2026-01-31T08:00:00+08:00"},
+                        {"reviewed_at": "2026-01-30T17:00:00+08:00"}, {"statistic": "foreign average"},
+                        {"source_pdf": "https://example.test/unrelated.pdf"}, {"source_unit": "not a unit"},
+                        {"pdf_report_date": "2026-01-29"}, {"is_observed": False},
+                        {"pdf_cell": "different cell"}, {"pdf_sha256": "d" * 64}):
+            self.review = [*fixture()[1], {**receipt, "origin": "Imported", **changes}]
+            with self.subTest(changes=changes):
+                _, report = self.run_adapter()
+                self.assertEqual({r["anchor_report_date"] for r in report["targets"]}, {ORIGIN})
+                self.assertNotIn("conflicting_source_cell_identity_days_withheld", report["origins"][ORIGIN])
+
+    def test_label_window_checks_its_own_collision_cutoff_and_never_reads_foreign_prices(self):
+        class Unavailable:
+            def __str__(self):
+                raise AssertionError("an out-of-scope value must not be read")
+            __float__ = __repr__ = __str__
+
+        _, target = fake_day("2026-01-31")
+        poison = Unavailable()
+        rival = {**target, "origin": "Imported", "price_index": poison,
+                 "reviewed_at": "2026-02-01T22:00:00+08:00"}
+        self.review.append(rival)
+        # The date must be rejected before its (unrelated) proof is even read.
+        _, reserved = fake_day("2026-10-06")
+        self.review.append({**reserved, "pdf_cell": poison, "price_index": poison})
+        for when, expected in (("2026-02-01T22:00:00+08:00", 40.0),
+                               ("2026-02-01T22:00:01+08:00", None)):
+            with self.subTest(when=when):
+                _, report = self.run_adapter(label_cutoff=when)
+                first = next(r for r in report["targets"] if r["forecast_horizon"] == "daily" and r["forecast_step"] == 1)
+                self.assertEqual(first["actual"], expected)
+                self.assertEqual(first["anchor_report_date"], ORIGIN)
+                self.assertEqual(0 if expected is not None else 1,
+                                 report["label_panel"].get("conflicting_source_cell_identity_days_withheld", 0))
+                self.assertEqual(report["review_scope_skips"]["reserved_holdout_day"], 1)
+
+    def test_claim_conflicts_do_not_depend_on_other_prices_or_declared_scope(self):
+        class Unread:
+            def __str__(self):
+                raise AssertionError("competing amount was decoded")
+            __float__ = __repr__ = __str__
+
+        a, proof = fake_day(ORIGIN)
+        for field, alternate in (("product_category", "Foreign group"), ("product_name", "Other product"),
+                                 ("product_variant", "Frozen"), ("origin", "Imported"), ("unit", "piece")):
+            other = {**proof, field: alternate}
+            if field == "unit":
+                other.update(unit="per piece", source_unit="pcs")
+            other_series = "||".join(alternate if k == field else str(a[k]) for k in dev.SERIES_FIELDS)
+            for scope in ([SERIES], [other_series, SERIES]):
+                for amount in (None, "NOT NUMERIC", Unread()):
+                    with self.subTest(field=field, widened=len(scope) == 2, amount_type=type(amount).__name__):
+                        self.review = [proof, {**other, "price_index": amount}]
+                        self.raw = [dict(a, price_index=Unread()),
+                                    {**a, field: alternate, "price_index": Unread()}]
+                        panels, report = self.run_adapter(declared_series=scope)
+                        self.assertNotIn(ORIGIN, panels)
+                        self.assertEqual(len(scope), report["origins"][ORIGIN]["conflicting_source_cell_identity_days_withheld"])
+                        self.assertTrue(all(r["anchor"] is None for r in report["targets"]))
+
+    def test_unopened_other_unit_prices_and_no_unit_guess_from_requested_series(self):
+        class Unread:
+            def __str__(self):
+                raise AssertionError("foreign unit or ambiguous raw amount was decoded")
+            __float__ = __repr__ = __str__
+
+        a, kg = fake_day(ORIGIN)
+        for unit in ("P / kg", "P/unit"):
+            with self.subTest(valid_unit=unit):
+                self.raw, self.review = [dict(a, unit=unit)], [dict(kg, unit="per kg", source_unit="kilograms")]
+                panels, _ = self.run_adapter()
+                self.assertEqual(panels[ORIGIN].observed_price.tolist(), [20.0])
+        # A numerically unreadable receipt masquerading as a kg observation
+        # must not be opened when its own underlying proof says otherwise.
+        for patch_fields in ({"source_unit": "piece"}, {"statistic": "foreign average"}):
+            self.raw = [a]
+            self.review = [kg, {**kg, **patch_fields, "price_index": Unread()}]
+            with self.subTest(invalid=patch_fields):
+                panels, _ = self.run_adapter()
+                self.assertEqual(panels[ORIGIN].observed_price.tolist(), [20.0])
+        piece = dict(kg, unit="pcs", source_unit="piece", pdf_cell="different physical cell", price_index=Unread())
+        foreign = dict(a, unit="per piece", price_index=Unread())
+        self.review, self.raw = [kg, piece], [dict(a, unit="kg"), foreign]
+        panels, report = self.run_adapter()
+        self.assertEqual(panels[ORIGIN].unit.tolist(), ["kg"])
+        self.assertEqual(report["review_scope_skips"], {"outside_declared_identity": 1})
+        self.assertEqual(report["raw_scope_skips"], {"outside_declared_identity": 1})
+        # When raw denomination is unknown, distinct, otherwise eligible kg and
+        # piece cells are ambiguous; declarations are not evidence for either.
+        self.raw = [dict(a, unit="P / UNIT", price_index=Unread()), foreign]
+        panels, report = self.run_adapter()
+        self.assertNotIn(ORIGIN, panels)
+        self.assertEqual(1, report["origins"][ORIGIN]["unresolved_raw_unit_scope_rows_withheld"])
+        # A future/at-cutoff alternative cannot retroactively change the unit.
+        self.raw, self.review = [dict(a, unit="P/unit")], [kg, dict(piece, reviewed_at=CUTOFF)]
+        panels, _ = self.run_adapter()
+        self.assertEqual(panels[ORIGIN].observed_price.tolist(), [20.0])
+
+    def test_unknown_unit_requires_exact_source_and_registered_receipt(self):
+        class Unread:
+            def __str__(self):
+                raise AssertionError("unresolved raw amount was decoded")
+            __float__ = __repr__ = __str__
+
+        a, proof = fake_day(ORIGIN)
+        self.raw = [dict(a, unit="unknown", price_index=Unread())]
+        for changes in ({"source_pdf": proof["source_pdf"].replace("www.da.gov.ph", "da.gov.ph")},
+                        {"source_unit": "P/unit"}, {"unit": "piece", "source_unit": "piece"},
+                        {"reviewed_at": LABEL_CUTOFF}):
+            self.review = [{**proof, **changes}]
+            with self.subTest(changes=changes):
+                panels, report = self.run_adapter()
+                self.assertNotIn(ORIGIN, panels)
+                self.assertTrue(all(r["anchor"] is None for r in report["targets"]))
+
     def test_unknown_in_origin_panel_if_review_was_later_that_day(self):
         idx = next(i for i, r in enumerate(self.review) if r["report_date"] == ORIGIN)
         self.review[idx]["reviewed_at"] = "2026-01-30T22:30:00+08:00"
