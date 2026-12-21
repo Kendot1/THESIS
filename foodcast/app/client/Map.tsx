@@ -17,11 +17,10 @@ const MarketMap = dynamic(() => import("../components/MarketMap"), {
 });
 
 interface MapProps {
-  marketStats: Record<string, { count: number }>;
   initialMarkets: MarketLocation[];
 }
 
-export default function MapClient({ marketStats, initialMarkets }: MapProps) {
+export default function MapClient({ initialMarkets }: MapProps) {
   const { t, language, isTransitioning } = useLanguage();
   const router = useRouter();
   const [userLoc, setUserLoc] = useState<{ lat: number, lng: number } | null>(null);
@@ -149,7 +148,6 @@ export default function MapClient({ marketStats, initialMarkets }: MapProps) {
         <div id="map-container" className="absolute inset-0 lg:relative lg:flex-1 lg:h-full z-0 lg:border-r border-gray-200">
           <MarketMap
             markets={markets}
-            marketStats={marketStats}
             userLocation={userLoc}
             selectedMarketId={selectedMarketId}
             hoveredMarketId={hoveredMarketId}
@@ -251,8 +249,6 @@ export default function MapClient({ marketStats, initialMarkets }: MapProps) {
           <div className="flex-1 overflow-y-auto p-4 space-y-3 scrollbar-thin scrollbar-thumb-gray-200 scrollbar-track-transparent">
             {filteredMarkets.map(market => {
               const isSelected = selectedMarketId === market.id;
-              const stats = marketStats[market.name] || { count: 0 };
-              const hasData = stats.count > 0;
 
               return (
                 <button

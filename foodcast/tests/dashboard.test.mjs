@@ -599,6 +599,67 @@ test('actual server pages serialize observed-only props even if their fetched da
   assert.equal(passed.initialProducts[0].predictedPrice, null);
   assert.equal(passed.initialProducts[0].forecastDate, null);
   assert.equal(passed.initialProducts[0].lastActualDate, '2026-11-16');
+
+  // The locator renders only its curated locations. Even with a current product
+  // publication available, it must not read that DTO in the server render.
+  const sentinel = 731.2316942875306;
+  const mapWireProduct = { ...live, id: 'foodcast-route-qa-lentil', name: 'Synthetic QA Lentil',
+    origin: 'QA Fixture', predictedPrice: sentinel, dailyForecast: [{ date: '2026-12-20', predicted_price: sentinel }] };
+  const mapReads = [];
+  let mapCacheTouches = 0;
+  const mapProtocol = { request(url, options, receive) {
+    mapReads.push([String(url), options.method]);
+    const request = new EventEmitter();
+    request.end = () => queueMicrotask(() => {
+      const response = Object.assign(new EventEmitter(), { statusCode: 200, headers: {} });
+      receive(response);
+      response.emit('data', Buffer.from(JSON.stringify([mapWireProduct])));
+      response.emit('end');
+      request.emit('close');
+    });
+    return request;
+  } };
+  const createMapData = () => loadData({
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [justBeforeMidnight])); }
+      static now() { return justBeforeMidnight.getTime(); }
+    },
+    process: {
+      env: { NEXT_PUBLIC_SUPABASE_URL: 'https://fixture.example.test', NEXT_PUBLIC_SUPABASE_ANON_KEY: 'fixture-key' },
+      cwd: () => '/fixture',
+      getBuiltinModule: name => ({ https: mapProtocol, http: mapProtocol, path, fs: {
+        existsSync: file => { mapCacheTouches++; return !file.endsWith('.json'); }, writeFileSync: () => {},
+      } })[name],
+    },
+    Buffer, setTimeout, clearTimeout,
+  });
+  // Positive wire control: the real data adapter retains the exact marker
+  // when explicitly requested inside this publication day.
+  assert.equal((await createMapData().fetchProducts())[0].predictedPrice, sentinel);
+  assert.deepEqual(mapReads.splice(0), [['https://fixture.example.test/functions/v1/foodcast/products?publication_day=2026-12-19', 'GET']]);
+  assert.ok(mapCacheTouches > 0);
+  mapCacheTouches = 0;
+  const locations = JSON.parse(fs.readFileSync(new URL('../app/lib/markets.json', import.meta.url), 'utf8'));
+  const markets = loadModule('app/lib/markets.ts', { './markets.json': locations });
+  const mapRoute = loadModule('app/Map/page.tsx', {
+    '../lib/data': createMapData(),
+    '../lib/markets': markets,
+    '../client/Map': props => {
+      passed = props;
+      return createElement('ul', null, ...props.initialMarkets.map(m => createElement('li', { key: m.id }, m.name)));
+    },
+    'react/jsx-runtime': jsxRuntime,
+  });
+  const mapHtml = renderToStaticMarkup(await mapRoute.default());
+  assert.deepEqual(mapReads, [], 'Map SSR must not read the forecast-bearing product provider');
+  assert.equal(mapCacheTouches, 0, 'Map SSR must not use a cached forecast-bearing DTO');
+  assert.deepEqual(Object.keys(passed), ['initialMarkets']);
+  assert.deepEqual(JSON.parse(JSON.stringify(passed.initialMarkets)), locations);
+  assert.match(mapHtml, /Agora Market/);
+  for (const surface of [mapHtml, JSON.stringify(passed)]) {
+    assert.ok(!surface.includes(String(sentinel)));
+    assert.doesNotMatch(surface, /predictedPrice|predicted_price|Synthetic QA Lentil|foodcast-route-qa-lentil/);
+  }
 });
 
 test('publication clock is neutral on server and wakes on the exact Manila boundary', () => {
