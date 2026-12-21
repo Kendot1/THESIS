@@ -111,6 +111,7 @@ def prepare_paired_weekly_frames(
 
     frames = {s:{} for s in series}
     blocked, evidence = Counter(), {}
+    input_support = {s:{0:set(), 1:set()} for s in series}
     support = {s:{0:set(), 1:set()} for s in series}
     eligible = {"training":0, "validation":0}
     for split in ("training", "validation"):
@@ -150,8 +151,9 @@ def prepare_paired_weekly_frames(
                         or (n == 0 and news[s]["absence_coverage"] is None)):
                     raise ValueError("Unknown or unaudited news semantics")
                 if split == "training":
-                    support[s][n].add(origin)
+                    input_support[s][n].add(origin)
                 arm = frames[s][split]
+                keys_before = len(arm["keys"])
                 for step in range(1, WEEKS+1):
                     t = targets[s,step]
                     if (t["anchor_status"] != "origin_known_persistence" or t["anchor"] != base[0]
@@ -169,6 +171,10 @@ def prepare_paired_weekly_frames(
                     arm["price_only"].append(price)
                     arm["price_news"].append((*price, n))
                     eligible[split] += 1
+                # Input-time news is not training support unless this series and
+                # origin contributed the four labelled leads in the declared cohort.
+                if split == "training" and len(arm["keys"]) - keys_before == WEEKS:
+                    support[s][n].add(origin)
 
     panels, report = _snapshot(preprocessor, raw, reviewed_cells, train, beginning, last_train_end,
                                training_labels_as_of, reserve, series, max_anchor_age_days, bind_labels=True)
@@ -192,12 +198,18 @@ def prepare_paired_weekly_frames(
     constant = [s for s in series if not support[s][0] or not support[s][1]]
     complete = eligible == expected and not blocked and not constant
     schema = {"price_only":PRICE, "price_news":PRICE+NEWS}
+
+    def counts_by_series(origins):
+        return {s:{"archive_absence_origins":len(origins[s][0]),
+                   "presence_origins":len(origins[s][1])} for s in series}
+
     return {
         "contract":CONTRACT, "target_definition":TARGET_DEFINITION, "feature_columns":schema,
         "status":"paired_development_frames_for_review" if complete else "withheld_incomplete_cohort",
         "expected_keys":expected, "eligible_keys":eligible, "first_blocking_reason_counts":dict(sorted(blocked.items())),
-        "training_news_support_by_series":{s:{"archive_absence_origins":len(support[s][0]),
-                                             "presence_origins":len(support[s][1])} for s in series},
+        "training_news_input_support_by_series":counts_by_series(input_support),
+        "training_news_support_by_series":counts_by_series(support),
+        "training_news_support_basis":"distinct_series_origins_with_all_four_reviewed_weekly_labels",
         "series_without_training_news_contrast":constant,
         "training_origins":list(train), "validation_origins":list(valid), "reserved_from":reserve.isoformat(),
         "training_labels_as_of_utc":as_of.isoformat(), "training_label_panel_sha256":labels_digest,

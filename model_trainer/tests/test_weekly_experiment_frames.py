@@ -158,6 +158,26 @@ class PairedWeeklyFramesTests(unittest.TestCase):
                 self.assertIsNone(out["frames_sha256"])
                 self.assertIsNone(out["by_series"])
 
+    def test_news_input_does_not_count_as_training_support_without_the_full_label_cohort(self):
+        # T1 has news, T2 a separately reviewed absence. The first removal
+        # leaves T1 with three labels; the second leaves it with none.
+        for missing, eligible, absence_complete in (
+            ({"2026-01-19"}, 7, 1),
+            ({"2026-01-19", "2026-01-31", "2026-02-02", "2026-02-09"}, 2, 0),
+        ):
+            with self.subTest(missing=missing):
+                out = self.run_frames(raw=self.raw[~self.raw.report_date.isin(missing)],
+                                      cells=self.cells[~self.cells.report_date.isin(missing)],repin=True)
+                self.assertEqual(out["eligible_keys"], {"training":eligible, "validation":4})
+                self.assertEqual(out["training_news_support_by_series"][SERIES],
+                                 {"archive_absence_origins":absence_complete, "presence_origins":0})
+                self.assertEqual(out["training_news_input_support_by_series"][SERIES],
+                                 {"archive_absence_origins":1, "presence_origins":1})
+                self.assertEqual(out["series_without_training_news_contrast"], [SERIES])
+                self.assertIsNone(out["by_series"])
+                self.assertIsNone(out["frames_sha256"])
+                self.assertFalse(out["training_authorized"] or out["publication_authorized"])
+
     def test_wrong_origin_pin_and_reservation_fail_closed(self):
         p = deepcopy(self.pins[:2]); p[0]["combined_input_sha256"] = "0"*64
         with self.assertRaisesRegex(ValueError,"retained origin digest"):
