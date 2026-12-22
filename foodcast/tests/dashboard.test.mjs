@@ -82,29 +82,72 @@ test('forecast accuracy metric is the validated within-five-percent rate', () =>
   assert.equal(verifiedPredictionSuccess({ ...metrics, sample_count: 29 }), null);
 });
 
-test('product endpoint supplies immutable forecast origin and model required by horizon chart', async () => {
-  const queries = [];
-  const handler = edgeHandler(query => {
-    queries.push(query);
-    const identity = { product_name: 'Lettuce', product_variant: 'Romaine', origin: 'Local', unit: 'kg', product_category: 'Vegetables' };
-    const data = {
+test('product endpoint preserves the saved vintage; the daily chart requires all seven points', async () => {
+  for (const count of [1, 7]) {
+    const queries = [];
+    const daily = Array.from({ length: count }, (_, i) => ({
+      product_id: 'lettuce', prediction_date: `2026-10-0${i + 3}`, predicted_price: 280 + i,
+      forecast_origin_date: '2026-10-02',
+    }));
+    const handler = edgeHandler(query => {
+      queries.push(query);
+      const identity = { product_name: 'Lettuce', product_variant: 'Romaine', origin: 'Local', unit: 'kg', product_category: 'Vegetables' };
+      const data = {
+        products: [{ id: 'lettuce', name: 'Lettuce', variant: 'Romaine', origin: 'Local', unit: 'kg', category: 'Vegetables' }],
+        food_prices: [1, 2, 3].map(day => ({ ...identity, report_date: `2026-10-0${day}`, price_index: 283.26 })),
+        forecast_runs: { id: 'vintage-a', model_run_id: 'model-a', metrics: { forecast_products: { lettuce: { origin_date: '2026-10-02', source: 'model' } } } },
+        forecast_values: daily,
+      }[query.table];
+      assert.ok(data, `unexpected table ${query.table}`);
+      return { data, error: null };
+    });
+    const response = await handler(new Request('https://example.test/products'));
+    assert.equal(response.status, 200);
+    const [product] = await response.json();
+    assert.equal(product.lastActualDate, '2026-10-03');
+    assert.equal(product.forecastOriginDate, '2026-10-02');
+    assert.equal(product.forecastModelRunId, 'model-a');
+    assert.equal(product.forecastSource, 'model');
+    assert.deepEqual(product.forecastData.filter(p => p.horizon === 'daily' && p.predicted != null)
+      .map(p => [p.date, p.predicted]), daily.map(p => [p.prediction_date, p.predicted_price]));
+    assert.equal(queries.find(q => q.table === 'forecast_values').filters.run_id, 'vintage-a');
+    const { forecastHorizonPoints } = loadModule('app/lib/data.ts');
+    const selected = Array.from(forecastHorizonPoints(product.forecastData, product.forecastOriginDate, 'daily'));
+    assert.deepEqual(selected.map(p => [p.date, p.predicted]),
+      count === 7 ? daily.map(p => [p.prediction_date, p.predicted_price]) : []);
+  }
+});
+
+test('stored monthly issue survives the actual products response and competing cropped rows cannot become chart values', async () => {
+  const issue = '2026-11-09';
+  const identity = { product_name: 'Lettuce', product_variant: 'Romaine', origin: 'Local', unit: 'kg', product_category: 'Vegetables' };
+  const valid = { product_id: 'lettuce', forecast_origin_date: issue, forecast_horizon: 'monthly', forecast_step: 1,
+    target_period_start: '2026-11-10', prediction_date: '2026-12-09', target_period_end: '2026-12-09',
+    covered_days: 30, period_days: 30, predicted_price: 100 };
+  const cropped = { ...valid, prediction_date: '2026-12-04', target_period_end: '2026-12-04', covered_days: 25, predicted_price: 999 };
+  const { marketAnalysisForecasts } = loadModule('app/lib/market-analysis.ts', { './data': loadModule('app/lib/data.ts') });
+  for (const [extra, expected] of [[[], [100]], [[cropped], []], [[{ ...cropped, forecast_origin_date: '2026-10-01' }], [100]]]) {
+    const tables = {
       products: [{ id: 'lettuce', name: 'Lettuce', variant: 'Romaine', origin: 'Local', unit: 'kg', category: 'Vegetables' }],
-      food_prices: [1, 2].map(day => ({ ...identity, report_date: `2026-10-0${day}`, price_index: 283.26 })),
-      forecast_runs: { id: 'vintage-a', model_run_id: 'model-a', metrics: {} },
-      forecast_values: [{ product_id: 'lettuce', prediction_date: '2026-10-03', predicted_price: 287.90 }],
-    }[query.table];
-    assert.ok(data, `unexpected table ${query.table}`);
-    return { data, error: null };
-  });
-  const response = await handler(new Request('https://example.test/products'));
-  assert.equal(response.status, 200);
-  const [product] = await response.json();
-  assert.equal(product.forecastOriginDate, '2026-10-02');
-  assert.equal(product.forecastModelRunId, 'model-a');
-  assert.equal(product.forecastData.at(-1).predicted, 287.90);
-  assert.equal(queries.find(q => q.table === 'forecast_values').filters.run_id, 'vintage-a');
-  const { forecastHorizonPoints } = loadModule('app/lib/data.ts');
-  assert.equal(forecastHorizonPoints(product.forecastData, product.forecastOriginDate, 'daily')[0].predicted, 287.90);
+      food_prices: ['2026-11-08', issue].map(report_date => ({ ...identity, report_date, price_index: 91 })),
+      forecast_runs: { id: 'saved-run', model_run_id: 'saved-model', metrics: { forecast_products: { lettuce: { origin_date: issue, source: 'model' } } } },
+      forecast_values: [{ product_id: 'lettuce', forecast_origin_date: issue, forecast_horizon: 'daily',
+        prediction_date: '2026-11-10', predicted_price: 91 }, valid, ...extra],
+    };
+    const handler = edgeHandler(query => ({ data: tables[query.table], error: null }));
+    const response = await handler(new Request('https://example.test/products'));
+    assert.equal(response.status, 200);
+    const [product] = await response.json();
+    const periods = product.forecastData.filter(p => p.horizon === 'monthly' && p.predicted != null);
+    assert.deepEqual(periods.map(p => [p.date, p.predicted, p.forecast_origin_date]),
+      expected.length ? [['2026-12-09', 100, issue]] : [['2026-12-04', 999, issue], ['2026-12-09', 100, issue]]);
+    assert.ok(product.forecastData.filter(p => p.actual != null).every(p => p.forecast_origin_date == null));
+    assert.deepEqual(Array.from(marketAnalysisForecasts(product, 'monthly'), p => p.predicted), expected);
+    // A previously cached payload has the same original boundaries/steps but
+    // no per-row origin. Its same-step/same-start conflict is still ambiguous.
+    const cached = { ...product, forecastData: product.forecastData.map(({ forecast_origin_date, ...p }) => p) };
+    assert.deepEqual(Array.from(marketAnalysisForecasts(cached, 'monthly'), p => p.predicted), expected);
+  }
 });
 
 test('news remains readable before the additive provenance migration is installed', async () => {

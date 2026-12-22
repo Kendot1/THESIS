@@ -38,7 +38,7 @@ const ForecastChart = dynamic(() => import("../components/ForecastChart"), {
 import ProductCard from "../components/ProductCard";
 import ScrollReveal from "../components/ScrollReveal";
 import ConfidenceGauge from "../components/ConfidenceGauge";
-import { Product as ProductType, ForecastDataPoint, fetchNews, fetchProductPriceHistory, DEFAULT_PRODUCT_IMAGE, formatRelativeAge, formatScheduledDaRefreshAge, ForecastHorizon, forecastHorizonPoints, productValidationReliability } from "../lib/data";
+import { Product as ProductType, ForecastDataPoint, fetchNews, fetchProductPriceHistory, mergeForecastHistory, DEFAULT_PRODUCT_IMAGE, formatRelativeAge, formatScheduledDaRefreshAge, ForecastHorizon, forecastHorizonPoints, productValidationReliability } from "../lib/data";
 import { useLanguage } from "../lib/i18n/LanguageContext";
 import { useClock, useForecastStatus, useProducts, useNews } from "../lib/hooks";
 import { encryptId, decryptId } from "../../lib/idCipher";
@@ -254,26 +254,7 @@ export default function Product({
   const chartData = useMemo(() => {
     if (!product) return [];
     const historicalPoints = chartHistory?.productId === product.id ? chartHistory.points : [];
-    if (historicalPoints.length === 0) return product.forecastData;
-
-    const byPeriod = new Map<string, ForecastDataPoint>();
-    const keyFor = (point: ForecastDataPoint) => `${point.horizon ?? "daily"}:${point.date}`;
-    historicalPoints.forEach(point => byPeriod.set(keyFor(point), point));
-    product.forecastData.forEach(point => {
-      const key = keyFor(point);
-      const historyPoint = byPeriod.get(key);
-      byPeriod.set(key, {
-        ...(historyPoint ?? {}),
-        ...point,
-        actual: historyPoint?.actual ?? point.actual,
-        predicted: point.predicted ?? historyPoint?.predicted ?? null,
-      });
-    });
-
-    const horizonOrder: Record<ForecastHorizon, number> = { daily: 0, weekly: 1, monthly: 2 };
-    return [...byPeriod.values()].sort((left, right) =>
-      left.date.localeCompare(right.date)
-      || horizonOrder[left.horizon ?? "daily"] - horizonOrder[right.horizon ?? "daily"]);
+    return mergeForecastHistory(product.forecastData, historicalPoints);
   }, [product, chartHistory]);
 
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -322,7 +303,7 @@ export default function Product({
       ...(freshHybrid ? chartData
         .filter(point => (point.horizon ?? "daily") === "daily" && point.actual != null && Number.isFinite(point.actual))
         .map(point => ({ ...point, predicted: null })) : []),
-      ...researchChartPoints(researchRows),
+      ...researchChartPoints(researchRows, researchResult?.contract),
     ]
     : chartData;
   const researchObservedAnchor = selectedChartData
