@@ -8,6 +8,7 @@ import {
 import {
   buildForecastSequenceData,
   addUtcDays,
+  dateOnly,
   meanFirstWeek,
   resolveForecastOrigin,
   selectFuturePredictions,
@@ -429,6 +430,7 @@ async function loadProducts() {
         date: String(row.prediction_date).split("T")[0],
         predicted_price: Number(row.predicted_price),
         forecast_horizon: row.forecast_horizon,
+        forecast_origin_date: dateOnly(row.forecast_origin_date),
         target_period_start: String(row.target_period_start).split("T")[0],
         target_period_end: String(row.target_period_end).split("T")[0],
         forecast_step: Number(row.forecast_step),

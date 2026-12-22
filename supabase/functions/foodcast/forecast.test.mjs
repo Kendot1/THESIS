@@ -54,13 +54,15 @@ test('charts persisted weekly and monthly points with full period bounds and par
     ['2026-10-26', '2026-11-01', 2, 7, 129.5],
   ]);
   assert.equal(weekly[4].date, '2026-10-27');
-  assert.match(weekly[4].name, /partial/);
+  assert.match(weekly[4].name, /partial \(2\/7 forecast days\)/);
+  assert.doesNotMatch(weekly[0].name, /partial/);
   assert.deepEqual(monthly.map(point => [point.target_period_start, point.target_period_end,
     point.covered_days, point.period_days, point.predicted]), [
     ['2026-09-01', '2026-09-30', 3, 30, 102],
     ['2026-10-01', '2026-10-31', 27, 31, 117],
   ]);
   assert.equal(monthly[1].date, '2026-10-27');
+  assert.match(monthly[1].name, /partial \(27\/31 forecast days\)/);
 });
 
 test('daily path alone cannot be relabeled or averaged into weekly and monthly forecasts', () => {
@@ -108,7 +110,7 @@ test('saved forecast origin keeps predictions aligned when product data trails t
   assert.equal(selected[0].date, '2026-10-06');
 });
 
-test('stale forecast origins fall back to the latest actual date and old paths are rejected', () => {
+test('new observations do not relabel saved forecasts or admit a different issue vintage', () => {
   const forecastOrigin = resolveForecastOrigin('2026-10-05', '2026-10-01');
   const oldRows = Array.from({ length: 30 }, (_, index) => ({
     prediction_date: new Date(Date.parse('2026-10-01T00:00:00Z')
@@ -117,8 +119,12 @@ test('stale forecast origins fall back to the latest actual date and old paths a
     predicted_price: 101 + index,
   }));
 
-  assert.equal(forecastOrigin, '2026-10-05');
-  assert.deepEqual(selectFuturePredictions(oldRows, forecastOrigin), []);
+  assert.equal(forecastOrigin, '2026-10-01');
+  assert.equal(selectFuturePredictions(oldRows, forecastOrigin).length, 30);
+  assert.deepEqual(selectFuturePredictions(oldRows, '2026-10-05'), []);
+  assert.deepEqual(selectFuturePredictions([{ ...oldRows[0], forecast_origin_date: '2026-09-30' },
+    ...oldRows.slice(1)], forecastOrigin), []); // missing first day of this vintage
+  assert.equal(resolveForecastOrigin('2026-10-05', 'invalid'), '2026-10-05');
 });
 
 test('stored period points follow a current saved origin even if last actual date is older', () => {

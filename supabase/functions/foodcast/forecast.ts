@@ -19,6 +19,7 @@ export interface NormalizedPrediction {
 }
 
 export interface SavedPeriodPrediction extends NormalizedPrediction {
+  forecast_origin_date?: string;
   forecast_horizon: "weekly" | "monthly";
   target_period_start: string;
   target_period_end: string;
@@ -47,6 +48,7 @@ export interface ForecastPoint {
   actual: number | null;
   predicted: number | null;
   horizon?: "daily" | "weekly" | "monthly";
+  forecast_origin_date?: string;
   target_period_start?: string;
   target_period_end?: string;
   forecast_step?: number;
@@ -83,7 +85,7 @@ export function addUtcDays(date: string, days: number): string {
   return parsed.toISOString().split("T")[0];
 }
 
-/** Use the saved forecast origin when it is current relative to this product's data. */
+/** Never move a valid saved vintage when a later price observation arrives. */
 export function resolveForecastOrigin(lastActualDate: string, savedOrigin?: string | null): string {
   const actual = dateOnly(lastActualDate);
   const saved = dateOnly(String(savedOrigin || ""));
@@ -292,6 +294,7 @@ export function buildForecastSequenceData(
 
     const ordered = savedPeriods.filter((row) => row.forecast_horizon === horizon)
       .filter((row) => isIsoDate(row.date) && row.date > origin
+        && (row.forecast_origin_date == null || dateOnly(row.forecast_origin_date) === origin)
         && isIsoDate(row.target_period_start) && isIsoDate(row.target_period_end)
         && row.target_period_start <= row.target_period_end
         && Number.isInteger(row.forecast_step) && row.forecast_step > 0
@@ -302,10 +305,13 @@ export function buildForecastSequenceData(
     ordered.forEach((period) => {
       result.push({
         date: period.date,
-        name: periodLabel(horizon, period.target_period_start, period.target_period_end),
+        name: periodLabel(horizon, period.target_period_start, period.target_period_end)
+          + (period.covered_days < period.period_days
+            ? ` · partial (${period.covered_days}/${period.period_days} forecast days)` : ""),
         actual: null,
         predicted: roundPrice(period.predicted_price),
         horizon,
+        ...(period.forecast_origin_date == null ? {} : { forecast_origin_date: dateOnly(period.forecast_origin_date) }),
         target_period_start: period.target_period_start,
         target_period_end: period.target_period_end,
         forecast_step: period.forecast_step,
