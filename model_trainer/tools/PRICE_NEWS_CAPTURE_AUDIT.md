@@ -1,0 +1,34 @@
+# Audit an existing paired DA raw capture
+
+This offline command answers one question: **Do the files and timestamps in this local capture agree with one another at the specified time?** It never answers whether a price or article was ready for a model. A consistent inventory is not a forecast, a true count of news, proof of official provenance, or approval to issue.
+
+Run on a **local disk**, using Python 3.10 or later (standard library only). Replace both placeholders. Use the capture's Manila calendar day and include the UTC offset.
+
+```sh
+python -IB model_trainer/tools/audit_price_news_capture.py --capture "<local run directory>" --as-of "<YYYY-MM-DDTHH:MM:SS+08:00>"
+```
+
+An optional `--expected-manifest-sha256 <digest>` compares to a digest you already have. Comparing to a digest you just calculated from the same package is not independent verification. The command does not modify the directory, navigate URLs, load model weights, fit, schedule, publish, or create a receipt. Capture data does not belong in this repository.
+
+## What it checks
+
+The adapter is for the **legacy paired raw DA capture**: a root `manifest.json` with scope `local_raw_source_capture_only`, a matching `started.json`, and `da/` and `news/` file inventories. This format had no explicit source schema version. An unknown declared schema, ambiguous reference, partial or unsupported record, wrong hash, oversized package, late evidence relative to the requested time, or out-of-directory path is rejected. An extended news-only inventory is a different format, not a substitute for a matching paired capture.
+
+- **Raw prices:** The bounded package has up to seven *listed report dates*. Reconcile the latest seven eligible dates and *all* matching PDF links inside the stored Daily Retail Price Range section. Check report receipt, byte length, PDF digest, sidecar page order and nonempty-table-row counts, and recorded parse time. These checks do not re-extract PDF contents. A PDF/date is not a mapped NCR Average observation: no identities, cell values or ready prices are extracted.
+- **Raw news:** Re-read the four stored listing pages, enumerate their article links in page order, and reconcile downloaded article receipts, exact source bytes, canonical tag, publisher date tags, sidecar and local capture/ingestion times. Repeated listings do not create additional versions. An unresolved duplicate canonical identity is rejected rather than merged. This is an inventory of downloaded versions, **not** 7/14/30-day counts; four captured pages do not establish complete historical coverage or a clean revision timeline. The saved body checksum is checked against the saved sidecar, but the tool does not re-extract or verify the text/byline against raw HTML. No publisher date is treated as a known feature-ready time.
+- **Timing:** Offset-aware local capture, retrieval, parse and ingestion times must not postdate the capture completion or caller's cutoff. Report dates and publisher claims are distinct from recorded observation times. Local timestamps are not trusted timestamps. The capture's own planned cutoff is not the prospective forecast deadline.
+
+Exit 0 means `local_inventory_consistent` for the referenced files in this particular format. Exit 1 means `rejected`; see the single reason. Both results always include `issue_eligible: false`. Per-source unavailable records fail closed. Unreferenced files on disk are not read; extra records declared in the manifest cannot silently pass. The tool assumes an ordinary, stable local filesystem: it does not authenticate the source, transport, operator, review, local clock or upstream completeness.
+
+## Before a future study
+
+1. Predeclare genuinely future issue dates, complete commodity/lead population, fixed candidate and comparator, issue cutoff and scoring rules. Pin the artifacts and obtain an independently verifiable commitment before the first issue. An old schedule, manual invocation or local hash is not prospective evidence.
+2. At issue time use only 14 eligible, strictly ordered observations of the same category, name, variant, origin and unit for both arms. Verify age support, source/version, report date, exact official NCR Average row/cell, review and availability by cutoff. Preserve missing or unsupported keys in the denominator. Do not substitute another product or a later report.
+3. Prove timely, consecutive, rechecked news listing traversal beyond the lookback, reconcile discovered canonical articles with their exact captured versions, revisions and source-supported dates, and establish when the derived inputs were actually ready. The frozen article model uses **global** publisher-date-plus-one-Manila-day availability and windows `[origin - w, origin)`. It does not use product-specific event judgements. Unknown coverage never means zero news.
+4. Only under a separately authorized and committed protocol may a prospective issuer use these inputs. Commit paired forecasts before target outcomes, keep late or failed slots, and evaluate the same matured keys without changing the incumbent. This inventory command never opens that gate.
+
+Run the synthetic suite:
+
+```sh
+python -IB -m unittest discover -s model_trainer/tests -p test_capture_audit_cli.py -v
+```
