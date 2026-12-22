@@ -10,7 +10,7 @@ const ForecastChart = dynamic(() => import("../components/ForecastChart"), {
   ssr: false,
 });
 import ScrollReveal from "../components/ScrollReveal";
-import { Product, fetchCategories, fetchProductPriceHistory, DEFAULT_PRODUCT_IMAGE, forecastHorizonPoints, type ForecastHorizon, type ForecastDataPoint } from "../lib/data";
+import { Product, fetchCategories, fetchProductPriceHistory, mergeForecastHistory, DEFAULT_PRODUCT_IMAGE, forecastHorizonPoints, type ForecastHorizon, type ForecastDataPoint } from "../lib/data";
 import { useLanguage } from "../lib/i18n/LanguageContext";
 import { encryptId } from "../../lib/idCipher";
 import { useProducts, useTrendingInteractions, useNews } from "../lib/hooks";
@@ -184,7 +184,7 @@ function PredictContent({ initialProducts }: PredictProps) {
     && (process.env.NEXT_PUBLIC_FOODCAST_LOCAL_MODEL === "current-hybrid"
       || process.env.NEXT_PUBLIC_FOODCAST_LOCAL_MODEL === "rolling-research");
   const useCurrentAverage = currentAverageEnabled;
-  const [catalogResearch, setCatalogResearch] = useState<Record<string, { origin: string; predictions: StagingForecast[] }>>({});
+  const [catalogResearch, setCatalogResearch] = useState<Record<string, { origin: string; contract?: string; predictions: StagingForecast[] }>>({});
   const activeCatalogResearch = useCurrentAverage ? catalogResearch : {};
   useEffect(() => {
     if (!useCurrentAverage) return;
@@ -193,11 +193,11 @@ function PredictContent({ initialProducts }: PredictProps) {
       .then(async response => {
         const result = await response.json();
         if (!response.ok || !Array.isArray(result.items)) throw new Error('Catalog unavailable');
-        const items: Record<string, { origin: string; predictions: StagingForecast[] }> = {};
+        const items: Record<string, { origin: string; contract?: string; predictions: StagingForecast[] }> = {};
         for (const item of result.items) {
           if (!item.product?.id || !/^\d{4}-\d{2}-\d{2}$/.test(item.forecast_origin)
             || !Array.isArray(item.predictions) || item.predictions.some((row: StagingForecast) => row.forecast_origin !== item.forecast_origin)) throw new Error('Invalid catalog contract');
-          items[item.product.id] = { origin: item.forecast_origin, predictions: item.predictions };
+          items[item.product.id] = { origin: item.forecast_origin, contract: item.contract, predictions: item.predictions };
         }
         if (!cancelled) setCatalogResearch(items);
       }).catch(() => { if (!cancelled) setCatalogResearch({}); });
@@ -217,18 +217,10 @@ function PredictContent({ initialProducts }: PredictProps) {
   const featuredFullData = useMemo(() => {
     const saved = featuredProduct?.forecastData ?? [];
     const history = featuredHistory?.productId === featuredProductId ? featuredHistory?.points ?? [] : [];
-    const byPeriod = new Map<string, ForecastDataPoint>();
-    history.filter(point => (point.horizon ?? "daily") === "daily" && point.actual != null && Number.isFinite(point.actual))
-      .forEach(point => byPeriod.set(`daily:${point.date}`, { ...point, predicted: null }));
-    saved.forEach(point => {
-      const key = `${point.horizon ?? "daily"}:${point.date}`;
-      const observed = byPeriod.get(key);
-      byPeriod.set(key, { ...point, actual: observed?.actual ?? point.actual });
-    });
-    return [...byPeriod.values()].sort((a, b) => a.date.localeCompare(b.date));
+    return mergeForecastHistory(saved, history);
   }, [featuredProduct, featuredProductId, featuredHistory]);
   const [featuredResearch, setFeaturedResearch] = useState<{
-    productId: string; origin: string; predictions: StagingForecast[];
+    productId: string; origin: string; contract?: string; predictions: StagingForecast[];
   } | null>(null);
   useEffect(() => {
     if (!useCurrentAverage || !featuredProductId) return;
@@ -243,7 +235,7 @@ function PredictContent({ initialProducts }: PredictProps) {
           || result.predictions.some((row: StagingForecast) => row.forecast_origin !== result.forecast_origin)) {
           throw new Error("Current daily-model average unavailable");
         }
-        if (!cancelled) setFeaturedResearch({ productId, origin: result.forecast_origin, predictions: result.predictions });
+        if (!cancelled) setFeaturedResearch({ productId, origin: result.forecast_origin, contract: result.contract, predictions: result.predictions });
       })
       .catch(() => { if (!cancelled) setFeaturedResearch(null); });
     return () => { cancelled = true; };
@@ -256,7 +248,7 @@ function PredictContent({ initialProducts }: PredictProps) {
       ...featuredFullData
         .filter(point => (point.horizon ?? "daily") === "daily" && point.actual != null && Number.isFinite(point.actual))
         .map(point => ({ ...point, predicted: null })),
-      ...researchChartPoints(selectedResearch?.predictions ?? []),
+      ...researchChartPoints(selectedResearch?.predictions ?? [], selectedResearch?.contract),
     ]
     : featuredFullData;
   const featuredForecast = useCurrentAverage || featuredProduct?.forecastSource === "model"
@@ -357,7 +349,7 @@ function PredictContent({ initialProducts }: PredictProps) {
         image: p.image,
         currentPrice: p.currentPrice,
         predictedPrice: useCurrentAverage
-          ? forecastHorizonPoints(researchChartPoints(activeCatalogResearch[p.id]?.predictions ?? []), activeCatalogResearch[p.id]?.origin, featuredHorizon)[0]?.predicted ?? null
+          ? forecastHorizonPoints(researchChartPoints(activeCatalogResearch[p.id]?.predictions ?? [], activeCatalogResearch[p.id]?.contract), activeCatalogResearch[p.id]?.origin, featuredHorizon)[0]?.predicted ?? null
           : p.predictedPrice
       });
     });

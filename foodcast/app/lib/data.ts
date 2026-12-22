@@ -1,4 +1,4 @@
-import { rollingPeriods } from './rolling-periods';
+import { ROLLING_CONTRACT, rollingPeriods } from './rolling-periods';
 import { localNewsEnabled, isAbsCbnArticle } from './news-source';
 
 export const DEFAULT_PRODUCT_IMAGE = "https://images.unsplash.com/photo-1610348725531-843dff563e2c?auto=format&fit=crop&q=80&w=800";
@@ -11,6 +11,8 @@ export interface ForecastDataPoint {
   actual: number | null;
   predicted: number | null;
   horizon?: ForecastHorizon;
+  forecast_origin_date?: string;
+  forecast_contract?: string;
   target_period_start?: string;
   target_period_end?: string;
   forecast_step?: number;
@@ -204,23 +206,74 @@ export function forecastTargetDate(origin: string | undefined, horizon: Forecast
   try { return rollingPeriods(origin)[horizon][0].target_end; } catch { return null; }
 }
 
-/** Select only exact saved ranges; never relabel calendar forecasts as rolling. */
+/** Add observed history without collapsing two saved predictions onto one date.
+ * A duplicate must reach the horizon selector so it can abstain. */
+export function mergeForecastHistory(saved: ForecastDataPoint[], history: ForecastDataPoint[]): ForecastDataPoint[] {
+  const actuals = new Map<string, ForecastDataPoint>();
+  const key = (point: ForecastDataPoint) => `${point.horizon ?? "daily"}:${point.date}`;
+  for (const point of [...saved, ...history]) {
+    if (point.actual != null && Number.isFinite(point.actual)) {
+      actuals.set(key(point), { ...point, predicted: null });
+    }
+  }
+  const forecasts = saved.filter(point => point.predicted != null || point.actual == null)
+    .map(point => point.actual == null ? point : { ...point, actual: null });
+  return [...actuals.values(), ...forecasts]
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// These are the IDs actually checked by local-rolling.ts before returning data.
+// The incumbent Edge payload has no such marker; never manufacture one for it.
+const rollingContractIds = new Set([ROLLING_CONTRACT, "research_rolling_daily7_weekly4_monthly1_v1",
+  "fresh_rolling_weekly4_monthly1_v1"]);
+const utcDay = 86_400_000;
+function isWholeCalendarMonth(start: string, end: string): boolean {
+  return start.endsWith("-01") && start.slice(0, 7) === end.slice(0, 7)
+    && new Date(Date.parse(end + "T00:00:00Z") + utcDay).getUTCDate() === 1;
+}
+
+/** Keep the saved record's own bounds. Two exact 30-day vintages are in use:
+ * issue through issue+29, or the following 30 days. Neither is a calendar month.
+ * A same-date duplicate or two possible month vintages is ambiguous. */
 export function forecastHorizonPoints(data: ForecastDataPoint[], origin: string | undefined, horizon: ForecastHorizon) {
-  if (!origin || !forecastTargetDate(origin, horizon)) return [];
+  if (!origin) return [];
+  let periods: ReturnType<typeof rollingPeriods>;
+  try { periods = rollingPeriods(origin); } catch { return []; }
   const selected: ForecastDataPoint[] = [];
-  for (const period of rollingPeriods(origin)[horizon]) {
+  for (const period of periods[horizon]) {
     const { target_start: start, target_end: end, lead: step, period_days: days } = period;
-    const matches = data.filter(point =>
+    const bounds = new Map([[end, start]]);
+    if (horizon === "monthly") {
+      const nextEnd = new Date(Date.parse(origin + "T00:00:00Z") + 30 * utcDay).toISOString().slice(0, 10);
+      bounds.set(nextEnd, periods.daily[0].target_start);
+    }
+    const candidates: ForecastDataPoint[] = data.filter((point): boolean =>
       (point.horizon === horizon || (!point.horizon && horizon === "daily"))
-      && point.date === end
-      && point.predicted != null && Number.isFinite(point.predicted) && point.predicted > 0
-      && (point.forecast_step == null || point.forecast_step === step)
-      && (point.target_period_start === start || (horizon === "daily" && point.target_period_start == null))
-      && (point.target_period_end === end || (horizon === "daily" && point.target_period_end == null))
-      && (point.covered_days == null || point.covered_days === days)
-      && (point.period_days == null || point.period_days === days));
-    if (matches.length !== 1) return [];
-    selected.push(matches[0]);
+      && (point.predicted != null || point.actual == null) && (bounds.has(point.date)
+        || (horizon === "weekly" && point.forecast_step === step)
+        // A cropped rival can miss both expected end dates but still claim
+        // this exact issued month. Do not silently choose the valid-looking row.
+        || (horizon === "monthly" && point.forecast_step === step
+          && (point.forecast_origin_date === origin
+            // Older cached /products payloads had no row origin. An otherwise
+            // matching start and step still make a forward cropped row a rival.
+            || (point.forecast_origin_date == null && point.date > origin
+              && (point.target_period_start === start || point.target_period_start === periods.daily[0].target_start))))));
+    if (candidates.length !== 1) return [];
+    const point = candidates[0];
+    const expectedStart = bounds.get(point.date);
+    if (!expectedStart || point.predicted == null || !Number.isFinite(point.predicted) || point.predicted <= 0
+      || (point.forecast_origin_date != null && point.forecast_origin_date !== origin)
+      || (point.forecast_step != null && point.forecast_step !== step)
+      || (horizon !== "daily" && point.forecast_contract != null && !rollingContractIds.has(point.forecast_contract))
+      // E.g. a saved June 1–30 is indistinguishable from calendar June without
+      // producer provenance. A genuine but untagged rolling month must abstain.
+      || (horizon === "monthly" && !point.forecast_contract && isWholeCalendarMonth(expectedStart, point.date))
+      || (point.target_period_start !== expectedStart && !(horizon === "daily" && point.target_period_start == null))
+      || (point.target_period_end !== point.date && !(horizon === "daily" && point.target_period_end == null))
+      || ((point.covered_days != null || point.period_days != null)
+        && !(point.covered_days === days && point.period_days === days))) return [];
+    selected.push(point);
   }
   return selected;
 }
