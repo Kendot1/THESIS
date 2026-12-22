@@ -144,6 +144,46 @@ class AuditTests(unittest.TestCase):
             with self.subTest(cutoff=cutoff):
                 self.assertEqual(self.run_cli("--as-of", cutoff)[0], 1)
 
+    def test_cutoff_compares_exact_instants_across_offsets_and_fraction_spellings(self):
+        self.fx.manifest["completed_at"] = T + "55.1+08:00"
+        self.fx.save()
+        for cutoff in (T + "55.100+08:00", "2026-01-14T17:00:55.100000000Z",
+                       "2026-01-14T12:00:55.100000-05:00"):
+            with self.subTest(cutoff=cutoff):
+                code, result = self.run_cli("--as-of", cutoff)
+                self.assertEqual(code, 0)
+                self.assertFalse(result["issue_eligible"])
+                self.assertEqual(result["capture_completed_at"], T + "55.100000+08:00")
+        code, result = self.run_cli("--as-of", "2026-01-14T17:00:55.099999Z")
+        self.assertEqual((code, result["reason"]), (1, "capture_not_available_at_cutoff"))
+
+    def test_later_completion_is_never_truncated_to_cutoff(self):
+        self.fx.manifest["completed_at"] = T + "55.0000009+08:00"
+        self.fx.save()
+        code, result = self.run_cli("--as-of", T + "55.0000000+08:00")
+        self.assertEqual((code, result), (1, {"audit_status": "rejected",
+                         "reason": "timestamp_precision_unsupported", "issue_eligible": False}))
+
+    def test_invalid_offsets_or_unrepresentable_cutoff_fail_closed(self):
+        for cutoff, reason in (
+            ("2026-01-15T01:40:00+07:60", "invalid_timestamp"),
+            ("2026-01-15T01:40:00-00:60", "invalid_timestamp"),
+            ("2026-01-15T01:40:00+24:00", "invalid_timestamp"),
+            ("2026-01-15T01:40:00+08:00:01", "invalid_timestamp"),
+            ("2026-01-15T01:40:00.1234560000001Z", "timestamp_precision_unsupported"),
+            ("2026-01-15T01:40:00", "timestamp_requires_offset"),
+        ):
+            with self.subTest(cutoff=cutoff):
+                code, row = self.run_cli("--as-of", cutoff)
+                self.assertEqual((code, row["reason"], row["issue_eligible"]), (1, reason, False))
+
+    def test_rehashed_sidecar_timestamps_cannot_round_into_the_capture(self):
+        self.fx.edit_file("da/report-001.cells.json", parsed_at=T + "55.000000001+08:00")
+        self.rejected("timestamp_precision_unsupported")
+        self.fx.edit_file("da/report-001.cells.json", parsed_at=T + "55.000000000+08:00")
+        code, result = self.run_cli()
+        self.assertEqual((code, result["issue_eligible"]), (0, False))
+
     def test_receipt_at_or_after_feature_cutoff(self):
         self.fx.edit_file("da/report-001.cells.json", parsed_at="2026-01-15T02:10:00+08:00")
         self.rejected("report_parse_binding_mismatch")

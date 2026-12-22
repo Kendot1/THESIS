@@ -18,6 +18,10 @@ PRICE = "https://www.da.gov.ph/price-monitoring/"
 NEWS = "https://www.da.gov.ph/category/news/"
 CAP = "first_four_listing_pages_only_no_30_day_completeness_claim"
 HEX = re.compile(r"[0-9a-f]{64}")
+STAMP = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+    r"(?:\.([0-9]+))?(Z|[+-][0-9]{2}:[0-9]{2})?"
+)
 MAX_FILE = 16 * 1024 * 1024
 MAX_TOTAL = 256 * 1024 * 1024
 
@@ -32,13 +36,22 @@ def require(ok, reason):
 
 
 def stamp(value):
-    require(isinstance(value, str) and "T" in value, "invalid_timestamp")
+    match = STAMP.fullmatch(value) if isinstance(value, str) else None
+    require(match, "invalid_timestamp")
+    clock, fraction, offset = match.groups()
+    require(offset is not None, "timestamp_requires_offset")
+    if offset == "Z":
+        offset = "+00:00"
+    require(int(offset[1:3]) < 24 and int(offset[4:]) < 60, "invalid_timestamp")
+    # Never round a later observation down to a cutoff. Digits after the sixth
+    # are exactly representable when, and only when, they are all zero.
+    fraction = fraction or ""
+    require(not fraction[6:].strip("0"), "timestamp_precision_unsupported")
+    canonical = clock + ("." + fraction[:6].ljust(6, "0") if fraction else "") + offset
     try:
-        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(canonical)
     except ValueError:
         raise Rejected("invalid_timestamp") from None
-    require(value.utcoffset() is not None, "timestamp_requires_offset")
-    return value
 
 
 def day(value):
