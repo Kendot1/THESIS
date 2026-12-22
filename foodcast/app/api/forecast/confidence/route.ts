@@ -15,10 +15,12 @@ export async function GET(request: Request) {
   ||(context.lead!==null&&(!Number.isInteger(context.lead)||context.lead<1)))) return Response.json({error:'Invalid lead scope'},{status:400});
   if (historicalPicp) {
     const seriesKey = [q.get('category'),q.get('name'),q.get('variant'),q.get('origin'),q.get('unit')].join('||');
+    const matchesSeries = (row: { series_key: string; commodity_id: string }) =>
+      row.series_key === seriesKey && (!commodityId || row.commodity_id === commodityId);
     const loaded = await loadActiveModelPicpArtifact();
     let record = loaded?.artifact.records.find(row => row.model_run_id === loaded.activeRunId
       && row.status === 'valid' && row.forecast_horizon === q.get('horizon')
-      && (row.series_key === seriesKey || (!q.get('commodityId') || row.commodity_id === q.get('commodityId')))
+      && matchesSeries(row)
       && typeof row.empirical_coverage === 'number' && Number.isFinite(row.empirical_coverage)
       && row.empirical_coverage >= 0 && row.empirical_coverage <= 100
       && Number.isInteger(row.covered_count) && Number.isInteger(row.sample_count)
@@ -28,7 +30,7 @@ export async function GET(request: Request) {
       const reg = await approvedConfidenceRegistry();
       const found = reg.find((r): r is PicpAdmittedConfidence => r.method === 'out_of_sample_picp'
         && r.forecast_horizon === q.get('horizon')
-        && (r.series_key === seriesKey || (!q.get('commodityId') || r.commodity_id === q.get('commodityId'))));
+        && matchesSeries(r));
       if (found) {
         record = {
           model_run_id: found.model_run_id,
