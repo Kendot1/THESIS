@@ -355,8 +355,15 @@ def audit(capture, as_of, expected=None):
         url = NEWS if n == 1 else NEWS + f"page/{n}/"
         require(row["receipt"] == key + ".receipt.json" and row["status"] == "captured", "incomplete_news_listing")
         listing_receipt, raw = p.observe("news", key, "html", url)
+        # observe() has checked the whole redirect chain stays on an official DA host.
+        # Four requests are not four page positions if pagination folds back to page one.
+        final_url = listing_receipt["final_url"]
+        landed, requested_path = urlsplit(final_url), urlsplit(url).path
+        require(not landed.query and not landed.fragment
+                and landed.path in (requested_path, requested_path.removesuffix("/")),
+                "news_listing_page_identity_mismatch")
         first_at[row["receipt"]] = stamp(listing_receipt["finished_at"])
-        links = Listing(raw, url, True).links
+        links = Listing(raw, final_url, True).links
         require(type(row["links"]) is int and len(links) == row["links"], "news_listing_binding_mismatch")
         for link, _ in links:
             first.setdefault(link, row["receipt"])
