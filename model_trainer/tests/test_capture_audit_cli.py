@@ -221,6 +221,58 @@ class AuditTests(unittest.TestCase):
         self.fx.save()
         self.rejected("unreconciled_listed_articles")
 
+    def test_news_listing_pagination_collapsed_to_first_page_is_rejected(self):
+        # Each requested URL got a successful response but redirected to the same
+        # page and returned the same article, as an archive can do past its last page.
+        first = json.loads((self.base / "news/listing-01.receipt.json").read_bytes())
+        html = (self.base / "news" / first["file"]).read_bytes()
+        for n in range(2, 5):
+            key = f"listing-{n:02d}"
+            name = f"news/{key}.receipt.json"
+            old = json.loads((self.base / name).read_bytes())
+            del self.fx.files["news/" + old["file"]]
+            self.fx.receipt("news", key, "html", NEWS + f"page/{n}/", html, "10")
+            self.fx.manifest["news"]["listing_pages"][n-1]["links"] = 1
+            self.fx.edit_file(name, redirects=[NEWS], final_url=NEWS)
+        self.rejected("news_listing_page_identity_mismatch")
+
+    def test_each_final_news_page_must_match_its_requested_position(self):
+        # Still four *distinct* final URLs, but the two middle pages were swapped.
+        for key, page in (("listing-02", 3), ("listing-03", 2)):
+            dest = NEWS + f"page/{page}/"
+            self.fx.edit_file(f"news/{key}.receipt.json", redirects=[dest], final_url=dest)
+        self.rejected("news_listing_page_identity_mismatch")
+
+    def test_unverified_news_listing_routes_are_not_assumed_equivalent(self):
+        for dest in (NEWS + "page/20/", NEWS + "page/2/?paged=3",
+                     NEWS + "page/2/#page-3", NEWS.replace("news/", "notices/") + "page/2/"):
+            with self.subTest(dest=dest):
+                self.fx.edit_file("news/listing-02.receipt.json", redirects=[dest], final_url=dest)
+                self.rejected("news_listing_page_identity_mismatch")
+
+    def test_same_page_redirect_accepts_official_host_and_slash_and_resolves_relative_links(self):
+        # Page one and two may list the same article. The root-relative URL is on
+        # the official host that *returned* the listing, not the original www host.
+        html = b'<article><h1><a href="/fixture-article/">Test</a></h1></article>'
+        for n in (1, 2):
+            key = f"listing-{n:02d}"
+            name = f"news/{key}.receipt.json"
+            old = json.loads((self.base / name).read_bytes())
+            del self.fx.files["news/" + old["file"]]
+            requested = NEWS if n == 1 else NEWS + f"page/{n}/"
+            dest = requested.replace("www.da.gov.ph", "da.gov.ph").removesuffix("/")
+            self.fx.receipt("news", key, "html", requested, html, "10")
+            self.fx.edit_file(name, redirects=[dest], final_url=dest)
+        self.fx.edit_file("news/article-001.receipt.json",
+                          requested_url=ARTICLE.replace("www.da.gov.ph", "da.gov.ph"),
+                          redirects=[ARTICLE], final_url=ARTICLE)
+        code, result = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertFalse(result["issue_eligible"])
+        self.assertEqual(result["inventory"]["listing_pages_captured"], 4)
+        self.assertEqual(result["inventory"]["article_versions_downloaded"], 1)
+        self.assertEqual(result["archive_coverage"], "unknown_four_pages_only")
+
     def test_called_local_chronology_needs_discovery_first(self):
         self.fx.edit_file("news/article-001.receipt.json", request_started_at=T+"04+08:00")
         self.rejected("article_before_discovery")
