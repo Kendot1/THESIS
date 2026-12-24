@@ -32,3 +32,15 @@ Run the synthetic suite:
 ```sh
 python -IB -m unittest discover -s model_trainer/tests -p test_capture_audit_cli.py -v
 ```
+
+## Compare previously captured article versions
+
+The companion command groups observations from one to eight **already completed, paired raw captures** by their exact stored canonical URL. Specify a separately recorded manifest fingerprint for each input (a locally computed fingerprint checks byte consistency, not authorship). Choose an offset-aware cutoff at or after the completion of every supplied capture:
+
+```sh
+python -IB model_trainer/tools/audit_news_versions.py --as-of "<ISO time with offset>" --capture "<earlier run>" "<earlier manifest SHA-256>" --capture "<later run>" "<later manifest SHA-256>"
+```
+
+The command fully audits each pinned raw inventory before printing anything. A rejected, late-to-the-requested-cutoff, duplicate or incomplete input rejects the entire comparison. The separate news-only capture format is not accepted. The result is deterministic JSON on stdout; no file is written or changed. It retains every observation, even byte-identical repeats. It exposes the captured URLs, raw HTML and saved extracted-body fingerprints, publisher-claimed dates, and local observation and ingestion times. Private query/fragment URLs are not supported. The saved extracted body is hash-checked, **not independently re-extracted from HTML**. A changed page with the same extracted text is evidence of two raw versions, not proof that the articles were equivalent. Identical HTML with a changed saved extraction is flagged separately. Differing canonical URLs are never merged; shared request/final URLs are flagged for review. Tied observation times establish no order.
+
+First/last means **within the supplied inputs only**. The ledger does not reconstruct unobserved revisions, authenticate historical availability, certify archive coverage, calculate the model's 7/14/30-day features, or issue a forecast. No results grant eligibility.
