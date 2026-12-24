@@ -44,3 +44,50 @@ python -IB model_trainer/tools/audit_news_versions.py --as-of "<ISO time with of
 The command fully audits each pinned raw inventory before printing anything. A rejected, late-to-the-requested-cutoff, duplicate or incomplete input rejects the entire comparison. The separate news-only capture format is not accepted. The result is deterministic JSON on stdout; no file is written or changed. It retains every observation, even byte-identical repeats. It exposes the captured URLs, raw HTML and saved extracted-body fingerprints, publisher-claimed dates, and local observation and ingestion times. Private query/fragment URLs are not supported. The saved extracted body is hash-checked, **not independently re-extracted from HTML**. A changed page with the same extracted text is evidence of two raw versions, not proof that the articles were equivalent. Identical HTML with a changed saved extraction is flagged separately. Differing canonical URLs are never merged; shared request/final URLs are flagged for review. Tied observation times establish no order.
 
 First/last means **within the supplied inputs only**. The ledger does not reconstruct unobserved revisions, authenticate historical availability, certify archive coverage, calculate the model's 7/14/30-day features, or issue a forecast. No results grant eligibility.
+
+## Review proposed DA news observations without constructing features
+
+Use `review_da_news_inputs.py` to ask whether **every** candidate in a batch matches its exact
+archived DA source evidence by the cutoff. This is a private, offline source review, not a price
+prediction, news feature, or certification that the publisher wrote the story. Non-DA sources from
+a general-news collector do not qualify by labeling themselves DA. The program does not do HTTP,
+change a capture, issue a forecast, or export article text.
+
+Use a previously recorded, independently checked manifest SHA-256 for each local capture.
+Prepare a UTF-8 JSON document on standard input. The following is the input shape; angle-bracket
+values are placeholders, not accepted hashes:
+
+```json
+{
+  "schema": "foodcast.da_news_source_candidates.v1",
+  "candidates": [{
+    "manifest_sha256": "<64 lowercase hexadecimal characters>",
+    "receipt": "news/article-001.receipt.json",
+    "canonical_url": "https://www.da.gov.ph/example-article/",
+    "raw_html_sha256": "<exact raw source SHA-256>",
+    "saved_extracted_body_sha256": "<exact saved extraction SHA-256>"
+  }]
+}
+```
+
+```sh
+python -IB model_trainer/tools/review_da_news_inputs.py \
+  --capture "<local run directory>" "<verified manifest SHA-256>" \
+  --as-of "<offset-aware timestamp>" < candidates.json
+```
+
+A candidate must match a single version from the complete pinned capture audit and supply all five
+fields. Repeated observations of one URL on different runs stay separate. All URL hops must use one
+article path on the allowed HTTPS DA hosts (permitting the DA hostname alias and one final slash).
+The known `/price-monitoring/` index is a *price* source, never an article, even if a listing links to
+it and its receipts, raw canonical tag and saved body all agree. This is an exact route rejection,
+not a ban on legitimate news slugs containing the word “price”. Archive/navigation and asset routes
+are also excluded. This recognizes known non-article routes, not every possible WordPress page type.
+Unknown/ambiguous source identity, invalid input, a late capture or any mismatched candidate rejects
+the **whole batch**, with no accepted rows. A batch is limited to 1,024 candidates and 1 MiB of JSON.
+
+Exit 0 and `source_observations_matched` mean only that the requested captured evidence agreed.
+The receipt retains exact requested/final/canonical URLs, publisher date claims (including null),
+observation and ingestion times, and both digests. A publisher timestamp is not proof of feature
+availability. The captured four listing pages cannot establish complete archive coverage. Nothing
+here emits article counts, certifies a study, activates the news hybrid, or allows issuance.
