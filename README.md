@@ -62,7 +62,7 @@ Which model performed best when given the same prices and DA news counts? Each t
 | --- | ---: | ---: | ---: |
 | LightGBM | 5.2731 | 12.2471 | 5.3251 |
 | LSTM | 6.4042 | 12.8311 | 5.6953 |
-| Hybrid (50:50) | 5.3869 | 12.3217 | 4.0574 |
+| Hybrid | 5.3869 | 12.3217 | 4.0574 |
 
 ### Weekly
 
@@ -70,7 +70,7 @@ Which model performed best when given the same prices and DA news counts? Each t
 | --- | ---: | ---: | ---: |
 | LightGBM | 13.8862 | 32.8120 | 10.6062 |
 | LSTM | 16.3526 | 34.7414 | 10.8106 |
-| Hybrid (50:50) | 14.3284 | 33.1188 | 8.3839 |
+| Hybrid | 14.3284 | 33.1188 | 8.3839 |
 
 ### Monthly
 
@@ -78,7 +78,7 @@ Which model performed best when given the same prices and DA news counts? Each t
 | --- | ---: | ---: | ---: |
 | LightGBM | 21.4474 | 44.9246 | 16.1500 |
 | LSTM | 23.3375 | 45.9135 | 14.5205 |
-| Hybrid (50:50) | 21.3364 | 44.7326 | 13.0630 |
+| Hybrid | 21.3364 | 44.7326 | 13.0630 |
 
 Daily scores were independently recalculated; weekly and monthly scores are from the archived metrics report and await a fresh recalculation.
 
