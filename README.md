@@ -2,14 +2,14 @@
 
 FOODCAST is a thesis project for exploring **retail commodity prices in the Philippine National Capital Region (NCR)**. It brings together Department of Agriculture (DA) market reports, a bilingual market dashboard, and research on forecasting the price of a specific commodity on a future date.
 
-**Does the forecast use news?** The saved research model does: it combines past prices with counts of official DA articles. The reviewed local snapshot does not: its price-only pipeline explicitly disables news. Seeing a story on the website does not mean it influenced a forecast. On the historical matched cases, the news model reduced percentage error but increased error in pesos at all three horizons. The evidence does not support switching to it.
+**Does the forecast use news?** The saved research model does: it combines past prices with counts of official DA articles. The reviewed local snapshot does not: its price-only pipeline explicitly disables news. Seeing a story on the website does not mean it influenced a forecast. The results below compare LightGBM, LSTM and their 50:50 blend on the **same historical price-plus-news inputs**. They do not establish that adding news helped, or that the archived model should replace the price-only forecast.
 
 **In this README:** [How the system works](#how-the-system-works) · [Components](#components) · [Local setup](#local-setup) · [Model inputs and horizons](#model-inputs-and-horizons) · [Historical results](#historical-results) · [Reproduce the results](#reproduce-the-results) · [What would justify a new forecast?](#before-a-new-forecast)
 
 ## How the system works
 
 1. **Collect the source.** The [DA price-monitoring page](https://www.da.gov.ph/price-monitoring/) links to dated price reports. The [DA news archive](https://www.da.gov.ph/category/news/) is the first-party research source for article counts. Keep the report or article version and the time it was obtained; a publication date alone does not tell us what was available at forecast time.
-2. **Identify the observation.** A price belongs to an exact category, commodity, variant, origin and unit. Use the right row and the **NCR Average** column. For example, one Local Round Scad row in the December 18, 2026 report has an average of ₱298.78 and a prevailing price of ₱300.00. Reading the neighboring column would change the target while still producing a plausible number. A downloaded PDF is evidence, not a model-ready price.
+2. **Identify the observation.** A price belongs to an exact category, commodity, variant, origin and unit. Use the right row and the **NCR Average** column. The average and prevailing prices can differ even in the same row. The neighboring prevailing-price column is not the model target. A downloaded PDF is evidence, not a model-ready price.
 3. **Make a dated forecast outside the web request.** Each forecast has an issue date (when the prediction was made) and a target date (the day whose price it predicts). The local price-only snapshot and the archived price-plus-news experiment are different paths. The latter has six saved models, not a live training job triggered by a page view.
 4. **Serve prices, news and forecasts separately.** In the local design, visitors can search in English or Filipino, inspect a commodity, open market locations and browse news. The local forecast API reads saved forecasts. A missing forecast for an exact variant is not permission to show another variant or use a different issue date. Missing data should look different from a real zero.
 
@@ -20,7 +20,7 @@ FOODCAST is a thesis project for exploring **retail commodity prices in the Phil
 | Web app | A Next.js application in [`foodcast/`](./foodcast/README.md). The updated **local working frontend** is the design reference. It is not assumed to match whichever version is online. |
 | Tracked data and API code | The [price writer](./scraper/db.py) upserts extracted rows into the `food_prices` table. The repository also contains a [Supabase Edge Function](./supabase/functions/foodcast/index.ts) for dashboard data and saved forecast selection. These are code paths, not evidence that a particular deployment or job ran. |
 | Local snapshot | The inspected local workflow runs `prospective_snapshot_cli` with `use_news=False` and loads `calendar_lead_v2`. Its local `/api/forecast/latest` route reads saved outputs. News displayed by the separate news route is not a numeric input to that snapshot. These local pieces need not be present in a fresh clone. |
-| Archived price-plus-news study | A LightGBM tree ensemble and an LSTM neural network make separate predictions for each forecast horizon. Their average is evaluated against a **fixed historical price-only comparator**, not against the local snapshot above. |
+| Archived price-plus-news study | A LightGBM tree ensemble and an LSTM neural network make separate predictions for each forecast horizon. The study saves both component predictions and their 50:50 average for each eligible case. The table compares those three outputs, not a live application run. |
 | Repository trainer | [`model_trainer/README.md`](./model_trainer/README.md) documents a separate trainer and its own evaluation and promotion rules. Do not use its scores or ensemble settings to describe the archived article-count experiment. |
 
 ## Local setup
@@ -40,11 +40,9 @@ Open `http://localhost:3000`. The dev script reads the project root’s `.env`; 
 
 Each example identifies a category, commodity, variant, origin and unit, plus a forecast issue date, target date, horizon and lead. The target is the **price on the target date in pesos per recorded unit**, never a weekly or monthly average.
 
-| Horizon | Target for an issue date |
-| --- | --- |
-| Daily-7 | Each individual day from 1 through 7 calendar days after issue. |
-| Weekly-4 | The Sunday closing each of the next four full Monday–Sunday weeks. Week 1 starts on the first Monday **strictly after** issue, even if issue itself is a Monday. |
-| Monthly-1 | The last calendar day of the following month. |
+- **Daily-7:** each of the next seven calendar days.
+- **Weekly-4:** the Sunday closing each of the next four full Monday–Sunday weeks. Week 1 starts on the first Monday **strictly after** issue, even when issue itself is a Monday.
+- **Monthly-1:** the last calendar day of the following month.
 
 There are six saved checkpoints: one **LightGBM** and one **LSTM** for each of the three horizons. For the saved candidate, training used targets **before July 1, 2025**. The archived report identifies no separate development population or development scores for this candidate; unavailable training/development metrics should not be read as zero. The tree receives 21 values: 14 prior observed prices for the exact series, three counts of distinct archived DA article IDs over 7/14/30 days, and four timing fields (lead, days to target, latest report date, report age). The LSTM reads those 14 prices in sequence, repeating the seven context fields at each step. The two outputs are returned to pesos and averaged:
 
@@ -56,26 +54,37 @@ The historic feature construction used the publisher date plus one Manila day as
 
 ## Historical results
 
-The historical price-plus-news predictions span **220,400** candidate keys. Exactly **213,404** had matching keys for the frozen price-only research comparator (96.83% of candidate keys, **not** 96.83% market coverage). Both arms were compared on the same matched keys and actual prices. This comparator is neither the site's local `calendar_lead_v2` snapshot nor a simple last-price benchmark.
+Which model performed best when given the same prices and DA news counts? Each table scores the three saved predictions against the **same actual prices** for that forecast horizon. Lower is better for all three measures.
 
-| Horizon | Candidate / matched keys | Issue dates in 2026 | Matched target dates in 2026 |
-| --- | ---: | --- | --- |
-| Daily | 133,708 / 129,721 | Apr 1 – Nov 15 | Apr 2 – Nov 16 |
-| Weekly | 71,200 / 68,791 | Apr 1 – Nov 8 | Apr 12 – Nov 15 |
-| Monthly | 15,492 / 14,892 | Apr 1 – Sep 30 | May 31 – Oct 31 |
+### Daily
 
-| Horizon | Model | MAE (₱) ↓ | RMSE (₱) ↓ | MAPE (%) ↓ | Within ₱5 (%) ↑ | Hits / matched |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Daily | Price + DA news | 5.3769 | 12.0836 | 4.0439 | 75.2808 | 97,655 / 129,721 |
-| Daily | Fixed price only | 5.3073 | 11.8606 | 5.8920 | 75.8713 | 98,421 / 129,721 |
-| Weekly | Price + DA news | 14.4624 | 33.3666 | 8.4117 | 52.6871 | 36,244 / 68,791 |
-| Weekly | Fixed price only | 13.0076 | 31.6759 | 9.3031 | 60.7303 | 41,777 / 68,791 |
-| Monthly | Price + DA news | 21.7393 | 45.4091 | 13.0285 | 46.7902 | 6,968 / 14,892 |
-| Monthly | Fixed price only | 20.7794 | 44.3585 | 13.8180 | 46.3403 | 6,901 / 14,892 |
+| Model | MAE (PHP) | RMSE (PHP) | MAPE (%) |
+| --- | ---: | ---: | ---: |
+| LightGBM | 5.2731 | 12.2471 | 5.3251 |
+| LSTM | 6.4042 | 12.8311 | 5.6953 |
+| Hybrid (50:50) | 5.3869 | 12.3217 | 4.0574 |
 
-For each matched key let `e` be the predicted price minus the actual price. **MAE** is the mean of absolute errors; **RMSE** is the square root of the mean squared error and penalizes large misses. Both are in pesos per recorded unit. **MAPE** is 100 times the mean of absolute error divided by absolute actual price, excluding zero actuals (none here). **Within ₱5** is the share with absolute error **at most** ₱5, including exact ₱5 misses. Rates are not probabilities attached to individual forecasts.
+### Weekly
 
-For example, the weekly news model was within ₱5 in **5,533 fewer cases** than the comparator despite lower MAPE. Monthly, it had 67 more hits but still worse average and squared peso errors. Percentage error and peso error answer different questions. Since training populations and configurations also differed, the comparison cannot isolate the effect of news alone.
+| Model | MAE (PHP) | RMSE (PHP) | MAPE (%) |
+| --- | ---: | ---: | ---: |
+| LightGBM | 13.8862 | 32.8120 | 10.6062 |
+| LSTM | 16.3526 | 34.7414 | 10.8106 |
+| Hybrid (50:50) | 14.3284 | 33.1188 | 8.3839 |
+
+### Monthly
+
+| Model | MAE (PHP) | RMSE (PHP) | MAPE (%) |
+| --- | ---: | ---: | ---: |
+| LightGBM | 21.4474 | 44.9246 | 16.1500 |
+| LSTM | 23.3375 | 45.9135 | 14.5205 |
+| Hybrid (50:50) | 21.3364 | 44.7326 | 13.0630 |
+
+Daily scores were independently recalculated; weekly and monthly scores are from the archived metrics report and await a fresh recalculation.
+
+The hybrid had the lowest percentage error at all three horizons. LightGBM had the lowest MAE and RMSE for daily and weekly forecasts; the hybrid had the lowest values on all three measures for monthly forecasts. These are retrospective results, not a test on new data or proof that the news features caused an improvement.
+
+**How to read the measures.** MAE is the average absolute miss in pesos per recorded unit. RMSE is the square root of the mean squared miss in those same units; large errors matter more. MAPE is the average absolute miss divided by the absolute actual price, expressed as a percentage. An actual price of zero is excluded from MAPE only; there were no zero actuals in this saved population.
 
 ## Reproduce the results
 
@@ -94,31 +103,49 @@ python -IB model_trainer/tools/replay_price_news.py --bundle "<local path to art
 
 This verifies pinned inputs, six checkpoints and stored predictions, then recomputes 32 cases per horizon (96 total). It tests inference parity, **not** the accuracy table or the full 220,400-key population.
 
-**To reproduce the full table**, use the local research export at `artifacts/price_news_historical_results_20261202/` (relative to the research checkout, not included in a fresh GitHub clone). `REPORT.txt` records the study scope and training cutoff. `metrics.json` records the metrics and CSV checksums. Each `*_historical_predictions.csv` contains `actual`, `hybrid` and `baseline` already joined by exact series, issue date, target date, horizon and lead. A blank `baseline` means there is no matched comparator for that key, **not** a zero prediction. Verify the source checksums before comparing. The following read-only Python snippet recomputes each displayed measure from the three joined files; run it with the research checkout as the working directory.
+**To reproduce the three tables**, use the authorized local checkpoint-review archive at `artifacts/price_news_checkpoint_review_20261202/` (relative to the research checkout; it is not included in a fresh clone). `REPORT.txt` records the study scope and fit cutoff; `metrics.json` pins the three prediction files. Each CSV stores `actual`, `lightgbm`, `lstm` and `hybrid` on the same rows. This comparison covers **all 220,400 eligible historical keys**: 133,708 daily, 71,200 weekly and 15,492 monthly. It does not filter on whether an older price-only prediction was available. That separate historical comparison remains in the archived reports, not in these tables.
+
+<details>
+<summary>Archived scope and verification</summary>
+
+Each pair below gives the issue-date range, followed by its target-date range, both in 2026: **Daily**, Apr 1–Nov 15 → Apr 2–Nov 16; **Weekly**, Apr 1–Nov 8 → Apr 12–Nov 15; **Monthly**, Apr 1–Sep 30 → May 31–Oct 31. These are dates of already studied records, not dates for a new prospective comparison.
+
+The source for the recorded scores is the archived `metrics.json` (SHA-256 `3f25e644289090a55d3713540c6b4b4f9803774a232a491831f9b7c09a7f7888`), which records the three CSV checksums. The daily scores have been independently reproduced from the pinned prediction export. A local file-reading failure prevented independent weekly and monthly recalculation for this README revision; both tables retain the archived scores, not newly verified results. The complete three-horizon run below remains pending.
+
+</details>
+
+Run this read-only Python snippet from the research checkout. It does not train a model or generate a forecast.
 
 ```python
-from csv import DictReader
-from math import fsum, sqrt
+import csv
+import hashlib
+import json
+from math import fsum, isclose, isfinite, sqrt
 from pathlib import Path
 
-base = Path("artifacts/price_news_historical_results_20261202")
-files = sorted(base.glob("*_historical_predictions.csv"))
-if len(files) != 3:
-    raise SystemExit("Expected the three frozen horizon CSVs in the research checkout.")
-for path in files:
+root = Path("artifacts/price_news_checkpoint_review_20261202")
+pins = json.loads((root / "metrics.json").read_text(encoding="utf-8-sig"))["horizons"]
+columns = ("actual", "lightgbm", "lstm", "hybrid")
+
+for horizon, size in (("daily", 133708), ("weekly", 71200), ("monthly", 15492)):
+    path = root / f"{horizon}_historical_predictions.csv"
+    if hashlib.sha256(path.read_bytes()).hexdigest() != pins[horizon]["csv_sha256"]:
+        raise ValueError(f"{horizon}: not the frozen prediction export")
     with path.open(encoding="utf-8-sig", newline="") as f:
-        paired = [(float(r["actual"]), float(r["hybrid"]), float(r["baseline"]))
-                  for r in DictReader(f) if r["baseline"].strip()]
-    for col, arm in ((1, "news hybrid"), (2, "fixed price only")):
-        errors = [(abs(r[col] - r[0]), abs(r[0])) for r in paired]
-        n = len(errors)
+        rows = [tuple(float(r[k]) for k in columns) for r in csv.DictReader(f)]
+    if len(rows) != size or not all(isfinite(x) for row in rows for x in row):
+        raise ValueError(f"{horizon}: incomplete or non-finite records")
+    if not all(isclose(h, (g + l) / 2, rel_tol=1e-12, abs_tol=1e-10)
+               for _, g, l, h in rows):
+        raise ValueError(f"{horizon}: hybrid does not match the 50:50 blend")
+
+    for i, name in enumerate(("LightGBM", "LSTM", "Hybrid (50:50)"), 1):
+        errors = [(abs(row[i] - row[0]), abs(row[0])) for row in rows]
         pct = [e / a for e, a in errors if a != 0]
-        hits = sum(e <= 5 for e, _ in errors)
-        mae = fsum(e for e, _ in errors) / n
-        rmse = sqrt(fsum(e * e for e, _ in errors) / n)
+        mae = fsum(e for e, _ in errors) / size
+        rmse = sqrt(fsum(e * e for e, _ in errors) / size)
         mape = 100 * fsum(pct) / len(pct)
-        print(path.stem, arm, f"MAE={mae:.4f} RMSE={rmse:.4f} MAPE={mape:.4f}%",
-              f"within ₱5={100 * hits / n:.4f}% ({hits}/{n})")
+        print(horizon, name, f"MAE={mae:.4f} RMSE={rmse:.4f} MAPE={mape:.4f}%")
 ```
 
 No checkpoints, raw captures or per-record predictions are distributed here. See the [capture audit contract](./model_trainer/tools/PRICE_NEWS_CAPTURE_AUDIT.md) for what an offline timestamp or checksum can and cannot show.
